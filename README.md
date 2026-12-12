@@ -45,3 +45,7 @@ bash install_app.sh
 ```bash
 bash uninstall.sh
 ```
+
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0](LICENSE) 开源。任何基于本项目的修改或衍生作品在发布时均须遵循相同的 GPL-3.0 协议开源。
