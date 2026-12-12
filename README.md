@@ -4,6 +4,10 @@
 
 针对 **Razer Nommo Pro 2.1（USB）+ Razer Leviathan 利维坦巨兽（Mac 3.5mm 耳机口）** 组合设计，解决 macOS 下双音响只能二选一、系统音量键变灰或调节不细腻的问题。
 
+<p align="center">
+  <img src="docs/preview.jpg" alt="RazerStage 界面预览" width="360" />
+</p>
+
 ## 主要功能
 
 - **原生接管 Mac 系统音量键与控制中心滑块**：虚拟输出设备提供完整 `-72 dB ~ 0 dB` 对数音量曲线，无需关闭 SIP，支持键盘音量键、控制中心滑块与静音键。
