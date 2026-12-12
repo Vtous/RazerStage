@@ -1,0 +1,6 @@
+*.o
+*.app/
+*.driver/
+*.iconset/
+*.zip
+.DS_Store
