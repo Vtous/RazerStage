@@ -5,6 +5,7 @@ private let kPrefMode = "rs_mode"
 private let kPrefNommoGain = "rs_nommo_gain"
 private let kPrefLeviGain = "rs_levi_gain"
 private let kPrefDelayMs = "rs_delay_ms"
+private let kPrefAlertBuiltin = "rs_alert_builtin"
 
 // Bridge C callback to Swift singleton
 private weak var gSharedDelegate: AppDelegate?
@@ -23,7 +24,6 @@ final class LEDLevelMeterView: NSView {
         if linearPeak <= 0.0004 {
             newLit = 0
         } else {
-            // Logarithmic dB mapping: -48 dB -> 0 segments, -1 dB -> 24 segments
             let db = 20.0 * log10(Double(linearPeak))
             let normalized = max(0.0, min(1.0, (db + 48.0) / 47.0))
             newLit = Int(round(normalized * Double(segmentCount)))
@@ -31,7 +31,7 @@ final class LEDLevelMeterView: NSView {
 
         if newLit >= peakSegment && newLit > 0 {
             peakSegment = newLit - 1
-            peakHoldTicks = 10 // ~0.4s hold at 25fps
+            peakHoldTicks = 10
         } else if peakHoldTicks > 0 {
             peakHoldTicks -= 1
         } else if peakSegment >= 0 {
@@ -55,7 +55,7 @@ final class LEDLevelMeterView: NSView {
         let segW = (bounds.width - totalGaps) / CGFloat(segmentCount)
         let segH = bounds.height
 
-        let green  = NSColor(calibratedRed: 0.27, green: 0.84, blue: 0.17, alpha: 1.0) // Razer green
+        let green  = NSColor(calibratedRed: 0.27, green: 0.84, blue: 0.17, alpha: 1.0)
         let yellow = NSColor(calibratedRed: 1.00, green: 0.80, blue: 0.05, alpha: 1.0)
         let red    = NSColor(calibratedRed: 1.00, green: 0.24, blue: 0.20, alpha: 1.0)
         let offCol = NSColor.labelColor.withAlphaComponent(0.11)
@@ -66,13 +66,9 @@ final class LEDLevelMeterView: NSView {
             let path = NSBezierPath(roundedRect: rect, xRadius: 1.8, yRadius: 1.8)
 
             let activeColor: NSColor
-            if i < 16 {
-                activeColor = green
-            } else if i < 21 {
-                activeColor = yellow
-            } else {
-                activeColor = red
-            }
+            if i < 16 { activeColor = green }
+            else if i < 21 { activeColor = yellow }
+            else { activeColor = red }
 
             if i < litSegments {
                 activeColor.setFill()
@@ -86,7 +82,99 @@ final class LEDLevelMeterView: NSView {
     }
 }
 
+final class AppVolumeRowView: NSView {
+    let bundleID: String
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let muteBtn = NSButton()
+    private let slider = NSSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private let pctLabel = NSTextField(labelWithString: "100%")
+
+    var onVolumeChange: ((String, Float) -> Void)?
+    var onToggleMute: ((String) -> Void)?
+
+    init(entry: AudioAppEntry) {
+        self.bundleID = entry.bundleID
+        super.init(frame: NSRect(x: 0, y: 0, width: 308, height: 24))
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 308).isActive = true
+        heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 16).isActive = true
+
+        nameLabel.font = .systemFont(ofSize: 11)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.widthAnchor.constraint(equalToConstant: 96).isActive = true
+
+        muteBtn.bezelStyle = .inline
+        muteBtn.isBordered = false
+        muteBtn.target = self
+        muteBtn.action = #selector(muteClicked)
+        muteBtn.widthAnchor.constraint(equalToConstant: 18).isActive = true
+
+        slider.isContinuous = true
+        slider.controlSize = .small
+        slider.target = self
+        slider.action = #selector(sliderChanged)
+        slider.widthAnchor.constraint(equalToConstant: 122).isActive = true
+
+        pctLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        pctLabel.textColor = .secondaryLabelColor
+        pctLabel.alignment = .right
+        pctLabel.widthAnchor.constraint(equalToConstant: 34).isActive = true
+
+        row.addArrangedSubview(iconView)
+        row.addArrangedSubview(nameLabel)
+        row.addArrangedSubview(muteBtn)
+        row.addArrangedSubview(slider)
+        row.addArrangedSubview(pctLabel)
+
+        update(entry: entry)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(entry: AudioAppEntry) {
+        iconView.image = entry.icon
+        nameLabel.stringValue = entry.isPlaying ? "\(entry.name) ♪" : entry.name
+        let pct = Int(round(entry.volume * 100.0))
+        slider.doubleValue = Double(pct)
+        pctLabel.stringValue = entry.muted ? "静音" : "\(pct)%"
+        let sym = (entry.muted || pct == 0) ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        muteBtn.image = NSImage(systemSymbolName: sym, accessibilityDescription: "Mute")
+    }
+
+    @objc private func sliderChanged() {
+        let pct = Int(round(slider.doubleValue))
+        pctLabel.stringValue = "\(pct)%"
+        let sym = pct == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        muteBtn.image = NSImage(systemSymbolName: sym, accessibilityDescription: "Mute")
+        onVolumeChange?(bundleID, Float(pct) / 100.0)
+    }
+
+    @objc private func muteClicked() {
+        onToggleMute?(bundleID)
+    }
+}
+
 final class StagePopoverController: NSViewController {
+    private let rootStack = NSStackView()
+
     private let statusBadge = NSTextField(labelWithString: "")
     private let nommoDot = NSTextField(labelWithString: "")
     private let leviDot = NSTextField(labelWithString: "")
@@ -111,6 +199,17 @@ final class StagePopoverController: NSViewController {
     private let leviSlider = NSSlider(value: 100, minValue: 0, maxValue: 150, target: nil, action: nil)
     private let leviMeter = LEDLevelMeterView()
 
+    // System Alert Sound section
+    private let alertPctLabel = NSTextField(labelWithString: "40%")
+    private let alertTestBtn = NSButton(title: "试听", target: nil, action: nil)
+    private let alertSlider = NSSlider(value: 40, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private let alertBuiltinCheckbox = NSButton(checkboxWithTitle: "提示音改走 Mac mini 机箱小喇叭", target: nil, action: nil)
+
+    // Per-App Volume section
+    private let appsContainer = NSStackView()
+    private var appRowsByBundle: [String: AppVolumeRowView] = [:]
+
+    // Delay Alignment
     private let delayValLabel = NSTextField(labelWithString: "0 ms")
     private let delaySlider = NSSlider(value: 0, minValue: -60, maxValue: 60, target: nil, action: nil)
     private let delayResetBtn = NSButton(title: "归零", target: nil, action: nil)
@@ -120,6 +219,7 @@ final class StagePopoverController: NSViewController {
     private let loginCheckbox = NSButton(checkboxWithTitle: "开机自启", target: nil, action: nil)
     private let quitButton = NSButton(title: "退出", target: nil, action: nil)
 
+    var appMixer: PerAppAudioMixer?
     var onToggleLaunchAtLogin: (() -> Void)?
     var isLaunchAtLoginEnabled: (() -> Bool)?
     var onQuit: (() -> Void)?
@@ -127,21 +227,20 @@ final class StagePopoverController: NSViewController {
     private var meterTimer: Timer?
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 425))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 560))
         self.view = root
 
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 9
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(rootStack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -14),
+            rootStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 13),
+            rootStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            rootStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            rootStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -13),
         ])
 
         // 1. Header
@@ -156,9 +255,9 @@ final class StagePopoverController: NSViewController {
         headerRow.addArrangedSubview(NSView())
         headerRow.addArrangedSubview(statusBadge)
         headerRow.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(headerRow)
+        rootStack.addArrangedSubview(headerRow)
 
-        // 2. Device connection indicators
+        // 2. Device status dots
         let devRow = NSStackView()
         devRow.orientation = .horizontal
         devRow.spacing = 14
@@ -166,14 +265,12 @@ final class StagePopoverController: NSViewController {
         leviDot.font = .systemFont(ofSize: 11)
         devRow.addArrangedSubview(nommoDot)
         devRow.addArrangedSubview(leviDot)
-        stack.addArrangedSubview(devRow)
+        rootStack.addArrangedSubview(devRow)
 
-        stack.addArrangedSubview(makeSeparator())
+        rootStack.addArrangedSubview(makeSeparator())
 
         // 3. Master Volume
-        let masterHeader = makeLabelRow(left: "总音量（同步 Mac 音量键）", rightField: masterPercentLabel)
-        stack.addArrangedSubview(masterHeader)
-
+        rootStack.addArrangedSubview(makeLabelRow(left: "总音量（同步 Mac 音量键）", rightField: masterPercentLabel))
         let masterRow = NSStackView()
         masterRow.orientation = .horizontal
         masterRow.spacing = 8
@@ -183,62 +280,110 @@ final class StagePopoverController: NSViewController {
         muteButton.target = self
         muteButton.action = #selector(toggleMute)
         muteButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
-
         masterSlider.isContinuous = true
         masterSlider.target = self
         masterSlider.action = #selector(masterSliderChanged)
         masterSlider.widthAnchor.constraint(equalToConstant: 276).isActive = true
-
         masterRow.addArrangedSubview(muteButton)
         masterRow.addArrangedSubview(masterSlider)
-        stack.addArrangedSubview(masterRow)
+        rootStack.addArrangedSubview(masterRow)
 
-        stack.addArrangedSubview(makeSeparator())
+        rootStack.addArrangedSubview(makeSeparator())
 
-        // 4. Mode Picker
-        let modeTitle = NSTextField(labelWithString: "声场模式")
-        modeTitle.font = .systemFont(ofSize: 11.5, weight: .medium)
-        modeTitle.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(modeTitle)
-
+        // 4. Soundstage Mode
         modeControl.segmentStyle = .rounded
         modeControl.controlSize = .regular
         modeControl.target = self
         modeControl.action = #selector(modeChanged)
         modeControl.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(modeControl)
+        rootStack.addArrangedSubview(modeControl)
 
         modeDescLabel.font = .systemFont(ofSize: 10.5)
         modeDescLabel.textColor = .secondaryLabelColor
         modeDescLabel.lineBreakMode = .byWordWrapping
         modeDescLabel.maximumNumberOfLines = 2
         modeDescLabel.preferredMaxLayoutWidth = 308
-        stack.addArrangedSubview(modeDescLabel)
+        rootStack.addArrangedSubview(modeDescLabel)
 
-        stack.addArrangedSubview(makeSeparator())
+        rootStack.addArrangedSubview(makeSeparator())
 
-        // 5. Independent Speaker Balance
-        stack.addArrangedSubview(makeLabelRow(left: "天狼星 2.1（左右 + 低音炮）", rightField: nommoValLabel))
+        // 5. Dual-Speaker Gains + 24-segment LED Meters
+        rootStack.addArrangedSubview(makeLabelRow(left: "天狼星 2.1（左右 + 低音炮）", rightField: nommoValLabel))
         nommoSlider.isContinuous = true
         nommoSlider.target = self
         nommoSlider.action = #selector(nommoSliderChanged)
         nommoSlider.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(nommoSlider)
+        rootStack.addArrangedSubview(nommoSlider)
         configureMeter(nommoMeter)
-        stack.addArrangedSubview(nommoMeter)
+        rootStack.addArrangedSubview(nommoMeter)
 
-        stack.addArrangedSubview(makeLabelRow(left: "利维坦巨兽（屏幕正中）", rightField: leviValLabel))
+        rootStack.addArrangedSubview(makeLabelRow(left: "利维坦巨兽（屏幕正中）", rightField: leviValLabel))
         leviSlider.isContinuous = true
         leviSlider.target = self
         leviSlider.action = #selector(leviSliderChanged)
         leviSlider.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(leviSlider)
+        rootStack.addArrangedSubview(leviSlider)
         configureMeter(leviMeter)
-        stack.addArrangedSubview(leviMeter)
+        rootStack.addArrangedSubview(leviMeter)
 
-        stack.addArrangedSubview(makeSeparator())
+        rootStack.addArrangedSubview(makeSeparator())
 
-        // 6. Delay Alignment
+        // 6. System Alert Sound Control
+        let alertHeader = NSStackView()
+        alertHeader.orientation = .horizontal
+        alertHeader.alignment = .centerY
+        let alertTitle = NSTextField(labelWithString: "系统提醒音")
+        alertTitle.font = .systemFont(ofSize: 11.5, weight: .medium)
+        alertPctLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        alertPctLabel.textColor = .secondaryLabelColor
+        alertTestBtn.bezelStyle = .rounded
+        alertTestBtn.controlSize = .mini
+        alertTestBtn.target = self
+        alertTestBtn.action = #selector(testAlertSound)
+        alertHeader.addArrangedSubview(alertTitle)
+        alertHeader.addArrangedSubview(NSView())
+        alertHeader.addArrangedSubview(alertPctLabel)
+        alertHeader.addArrangedSubview(alertTestBtn)
+        alertHeader.widthAnchor.constraint(equalToConstant: 308).isActive = true
+        rootStack.addArrangedSubview(alertHeader)
+
+        alertSlider.isContinuous = true
+        alertSlider.controlSize = .small
+        alertSlider.target = self
+        alertSlider.action = #selector(alertSliderChanged)
+        alertSlider.widthAnchor.constraint(equalToConstant: 308).isActive = true
+        rootStack.addArrangedSubview(alertSlider)
+
+        alertBuiltinCheckbox.controlSize = .small
+        alertBuiltinCheckbox.target = self
+        alertBuiltinCheckbox.action = #selector(toggleAlertBuiltin)
+        rootStack.addArrangedSubview(alertBuiltinCheckbox)
+
+        rootStack.addArrangedSubview(makeSeparator())
+
+        // 7. Per-App Volume Mixer
+        let appHeader = NSStackView()
+        appHeader.orientation = .horizontal
+        appHeader.alignment = .centerY
+        let appTitle = NSTextField(labelWithString: "应用独立音量")
+        appTitle.font = .systemFont(ofSize: 11.5, weight: .medium)
+        let appHint = NSTextField(labelWithString: "<100% 启用独立控制")
+        appHint.font = .systemFont(ofSize: 10)
+        appHint.textColor = .tertiaryLabelColor
+        appHeader.addArrangedSubview(appTitle)
+        appHeader.addArrangedSubview(NSView())
+        appHeader.addArrangedSubview(appHint)
+        appHeader.widthAnchor.constraint(equalToConstant: 308).isActive = true
+        rootStack.addArrangedSubview(appHeader)
+
+        appsContainer.orientation = .vertical
+        appsContainer.alignment = .leading
+        appsContainer.spacing = 4
+        rootStack.addArrangedSubview(appsContainer)
+
+        rootStack.addArrangedSubview(makeSeparator())
+
+        // 8. Delay Alignment
         let delayHeader = NSStackView()
         delayHeader.orientation = .horizontal
         delayHeader.alignment = .centerY
@@ -255,22 +400,18 @@ final class StagePopoverController: NSViewController {
         delayHeader.addArrangedSubview(delayValLabel)
         delayHeader.addArrangedSubview(delayResetBtn)
         delayHeader.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(delayHeader)
+        rootStack.addArrangedSubview(delayHeader)
 
         delaySlider.isContinuous = true
+        delaySlider.controlSize = .small
         delaySlider.target = self
         delaySlider.action = #selector(delaySliderChanged)
         delaySlider.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(delaySlider)
+        rootStack.addArrangedSubview(delaySlider)
 
-        let delayHint = NSTextField(labelWithString: "负值延迟利维坦 · 正值延迟天狼星（消除双音响回声感）")
-        delayHint.font = .systemFont(ofSize: 10)
-        delayHint.textColor = .tertiaryLabelColor
-        stack.addArrangedSubview(delayHint)
+        rootStack.addArrangedSubview(makeSeparator())
 
-        stack.addArrangedSubview(makeSeparator())
-
-        // 7. Action Buttons
+        // 9. Action Buttons + Footer
         let actionRow = NSStackView()
         actionRow.orientation = .horizontal
         actionRow.spacing = 8
@@ -278,41 +419,36 @@ final class StagePopoverController: NSViewController {
         testButton.controlSize = .small
         testButton.target = self
         testButton.action = #selector(playTestTone)
-
         setDefaultButton.bezelStyle = .rounded
         setDefaultButton.controlSize = .small
         setDefaultButton.target = self
         setDefaultButton.action = #selector(setAsDefault)
-
         actionRow.addArrangedSubview(testButton)
         actionRow.addArrangedSubview(NSView())
         actionRow.addArrangedSubview(setDefaultButton)
         actionRow.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(actionRow)
+        rootStack.addArrangedSubview(actionRow)
 
-        // 8. Footer
         let footerRow = NSStackView()
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
         loginCheckbox.controlSize = .small
         loginCheckbox.target = self
         loginCheckbox.action = #selector(toggleLogin)
-
         quitButton.bezelStyle = .rounded
         quitButton.controlSize = .small
         quitButton.target = self
         quitButton.action = #selector(quitClicked)
-
         footerRow.addArrangedSubview(loginCheckbox)
         footerRow.addArrangedSubview(NSView())
         footerRow.addArrangedSubview(quitButton)
         footerRow.widthAnchor.constraint(equalToConstant: 308).isActive = true
-        stack.addArrangedSubview(footerRow)
+        rootStack.addArrangedSubview(footerRow)
     }
 
     override func viewWillAppear() {
         super.viewWillAppear()
-        refreshUI()
+        refreshUI(rebuildApps: true)
         meterTimer?.invalidate()
         meterTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
             self?.updateMetersOnly()
@@ -358,7 +494,39 @@ final class StagePopoverController: NSViewController {
         leviMeter.update(linearPeak: st.peak_leviathan)
     }
 
-    func refreshUI() {
+    func rebuildAppRows() {
+        guard let mixer = appMixer else { return }
+        let entries = mixer.listAudioApps()
+
+        for v in appsContainer.arrangedSubviews {
+            appsContainer.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        appRowsByBundle.removeAll()
+
+        if entries.isEmpty {
+            let empty = NSTextField(labelWithString: "暂无正在运行的可调音应用")
+            empty.font = .systemFont(ofSize: 11)
+            empty.textColor = .tertiaryLabelColor
+            appsContainer.addArrangedSubview(empty)
+        } else {
+            for entry in entries.prefix(6) {
+                let row = AppVolumeRowView(entry: entry)
+                row.onVolumeChange = { [weak self] bid, vol in
+                    self?.appMixer?.setAppVolume(bundleID: bid, volume: vol)
+                }
+                row.onToggleMute = { [weak self] bid in
+                    self?.appMixer?.toggleAppMute(bundleID: bid)
+                    self?.rebuildAppRows()
+                }
+                appRowsByBundle[entry.bundleID] = row
+                appsContainer.addArrangedSubview(row)
+            }
+        }
+        view.layoutSubtreeIfNeeded()
+    }
+
+    func refreshUI(rebuildApps: Bool = false) {
         let st = router_get_state()
 
         if !st.driver_present {
@@ -381,8 +549,11 @@ final class StagePopoverController: NSViewController {
         leviDot.stringValue = st.leviathan_connected ? "● 利维坦（3.5mm）" : "○ 利维坦未连接"
         leviDot.textColor = st.leviathan_connected ? .systemGreen : .tertiaryLabelColor
 
+        let isDragging = (NSApp.currentEvent?.type == .leftMouseDragged)
         let volPct = Int(round(st.master_volume * 100.0))
-        masterSlider.doubleValue = Double(volPct)
+        if !isDragging {
+            masterSlider.doubleValue = Double(st.master_volume * 100.0)
+        }
         masterPercentLabel.stringValue = st.master_muted ? "已静音" : "\(volPct)%"
         let muteIcon = st.master_muted || volPct == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
         muteButton.image = NSImage(systemSymbolName: muteIcon, accessibilityDescription: "Mute")
@@ -402,19 +573,29 @@ final class StagePopoverController: NSViewController {
         }
 
         let nPct = Int(round(st.nommo_gain * 100.0))
-        nommoSlider.doubleValue = Double(nPct)
+        if !isDragging { nommoSlider.doubleValue = Double(nPct) }
         nommoValLabel.stringValue = "\(nPct)%"
 
         let lPct = Int(round(st.leviathan_gain * 100.0))
-        leviSlider.doubleValue = Double(lPct)
+        if !isDragging { leviSlider.doubleValue = Double(lPct) }
         leviValLabel.stringValue = "\(lPct)%"
 
+        let alertPct = Int(round(router_get_system_alert_volume() * 100.0))
+        if !isDragging { alertSlider.doubleValue = Double(alertPct) }
+        alertPctLabel.stringValue = "\(alertPct)%"
+        alertBuiltinCheckbox.state = st.alert_uses_builtin ? .on : .off
+        alertBuiltinCheckbox.isEnabled = st.builtin_speaker_present
+
         let dMs = Int(round(st.delay_ms))
-        delaySlider.doubleValue = Double(dMs)
+        if !isDragging { delaySlider.doubleValue = Double(dMs) }
         delayValLabel.stringValue = dMs == 0 ? "0 ms" : (dMs > 0 ? "+\(dMs) ms" : "\(dMs) ms")
 
         setDefaultButton.isHidden = !st.driver_present || st.driver_is_default
         loginCheckbox.state = (isLaunchAtLoginEnabled?() ?? false) ? .on : .off
+
+        if rebuildApps {
+            rebuildAppRows()
+        }
     }
 
     // MARK: - Actions
@@ -430,7 +611,8 @@ final class StagePopoverController: NSViewController {
             router_set_master_mute(false)
         }
         router_set_master_volume(scalar)
-        refreshUI()
+        let volPct = Int(round(masterSlider.doubleValue))
+        masterPercentLabel.stringValue = "\(volPct)%"
     }
 
     @objc private func modeChanged() {
@@ -453,6 +635,22 @@ final class StagePopoverController: NSViewController {
         router_set_leviathan_gain(gain)
         UserDefaults.standard.set(gain, forKey: kPrefLeviGain)
         leviValLabel.stringValue = "\(Int(round(leviSlider.doubleValue)))%"
+    }
+
+    @objc private func alertSliderChanged() {
+        let scalar = Float(alertSlider.doubleValue / 100.0)
+        router_set_system_alert_volume(scalar)
+        alertPctLabel.stringValue = "\(Int(round(alertSlider.doubleValue)))%"
+    }
+
+    @objc private func testAlertSound() {
+        NSSound.beep()
+    }
+
+    @objc private func toggleAlertBuiltin() {
+        let useBuiltin = (alertBuiltinCheckbox.state == .on)
+        UserDefaults.standard.set(useBuiltin, forKey: kPrefAlertBuiltin)
+        router_set_alert_use_builtin_speaker(useBuiltin)
     }
 
     @objc private func delaySliderChanged() {
@@ -492,7 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let popoverVC = StagePopoverController()
-    private var eventMonitor: Any?
+    private let appMixer = PerAppAudioMixer()
 
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -510,7 +708,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         gSharedDelegate = self
 
-        // Restore persisted user preferences before starting audio
         let ud = UserDefaults.standard
         if ud.object(forKey: kPrefMode) != nil {
             router_set_mode(rs_mode_t(rawValue: UInt32(ud.integer(forKey: kPrefMode))))
@@ -524,8 +721,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ud.object(forKey: kPrefDelayMs) != nil {
             router_set_delay_ms(ud.float(forKey: kPrefDelayMs))
         }
+        if ud.object(forKey: kPrefAlertBuiltin) != nil {
+            router_set_alert_use_builtin_speaker(ud.bool(forKey: kPrefAlertBuiltin))
+        }
 
         _ = router_init(routerStateChangedCallback)
+
+        appMixer.onAppsChanged = { [weak self] in
+            guard let self = self, self.popover.isShown else { return }
+            self.popoverVC.rebuildAppRows()
+        }
+        appMixer.startMonitoring()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
@@ -533,6 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             btn.action = #selector(togglePopover)
         }
 
+        popoverVC.appMixer = appMixer
         popover.contentViewController = popoverVC
         popover.behavior = .transient
         popover.animates = true
@@ -559,12 +766,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        appMixer.stopAll()
         router_shutdown(true)
     }
 
     @objc private func handleWake() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             router_refresh_devices()
+            self?.appMixer.syncActiveTaps()
         }
     }
 
@@ -615,7 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            popoverVC.refreshUI()
+            popoverVC.refreshUI(rebuildApps: true)
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }

@@ -4,7 +4,9 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach_time.h>
 #include <math.h>
+#include <notify.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -12,13 +14,17 @@
 #include <string.h>
 #include <unistd.h>
 
-#define VIRTUAL_UID   "com.local.razerstage.device"
-#define LEVIATHAN_UID "BuiltInHeadphoneOutputDevice"
+#define VIRTUAL_UID         "com.local.razerstage.device"
+#define LEVIATHAN_UID       "BuiltInHeadphoneOutputDevice"
+#define BUILTIN_SPEAKER_UID "BuiltInSpeakerDevice"
 #define kRazerStageProperty_AudioChunk ((AudioObjectPropertySelector)'rsbf')
+#define kAudioServicesProperty_AlertVolume ((AudioServicesPropertyID)'ssvl')
 
 #define SAMPLE_RATE   48000.0f
 #define RING_FRAMES   32768
 #define RING_MASK     (RING_FRAMES - 1)
+#define TAP_RING_FRAMES 16384
+#define TAP_RING_MASK   (TAP_RING_FRAMES - 1)
 #define BASE_FILL     1536.0 // ~32ms smooth jitter/drift buffer
 
 typedef struct {
@@ -30,8 +36,15 @@ typedef struct {
     _Atomic float target_delay_frames;
 } stereo_ring_t;
 
+typedef struct {
+    float samples[TAP_RING_FRAMES * 6]; // interleaved 6ch from Process Tap
+    _Atomic uint64_t write_pos;
+    _Atomic uint64_t read_pos;
+} tap_ring_t;
+
 static stereo_ring_t gRingNommo;
 static stereo_ring_t gRingLevi;
+static tap_ring_t    gTapRings[RS_MAX_TAP_SLOTS];
 
 static pthread_mutex_t gCtrlMutex = PTHREAD_MUTEX_INITIALIZER;
 static rs_state_callback_t gOnChange = NULL;
@@ -40,6 +53,7 @@ static AudioDeviceID gVirtualDev = kAudioObjectUnknown;
 static _Atomic uint32_t gVirtualDevAtomic = kAudioObjectUnknown;
 static AudioDeviceID gNommoDev   = kAudioObjectUnknown;
 static AudioDeviceID gLeviDev    = kAudioObjectUnknown;
+static AudioDeviceID gBuiltInDev = kAudioObjectUnknown;
 
 static AudioDeviceIOProcID gNommoProc = NULL;
 static AudioDeviceIOProcID gLeviProc  = NULL;
@@ -49,11 +63,15 @@ static bool gPullThreadCreated = false;
 static _Atomic bool gPullThreadRunning = false;
 
 static bool gRunning = false;
+static _Atomic bool gOutputsSuspended = false;
+static bool gAlertUsesBuiltin = false;
 static bool gVolumeListenerAttached = false;
 static AudioDeviceID gListenedVirtualDev = kAudioObjectUnknown;
 
+#define IDLE_SUSPEND_NS (35ULL * 60ULL * 1000000000ULL) // 35 min idle -> release USB stream so Nommo Pro auto-sleeps (~1h total)
+
 // Real-time atomic DSP parameters
-static _Atomic float    gMasterVolScalar = 0.45f;
+static _Atomic float    gMasterVolScalar = 0.25f;
 static _Atomic uint32_t gMasterMuted     = 0;
 static _Atomic float    gNommoGain       = 1.0f;
 static _Atomic float    gLeviGain        = 1.0f;
@@ -82,8 +100,8 @@ static inline float soft_clip(float x) {
 static inline float master_scalar_to_linear(float scalar, bool muted) {
     if (muted || scalar <= 0.002f) return 0.0f;
     if (scalar >= 1.0f) return 1.0f;
-    float db = -72.0f + scalar * 72.0f;
-    return powf(10.0f, db / 20.0f);
+    // Smooth perceptual cubic curve (s^3): silky across 1%..100% and exact 1:1 match with CoreAudio Process Tap scaling
+    return scalar * scalar * scalar;
 }
 
 static void ring_reset(stereo_ring_t *r) {
@@ -121,7 +139,6 @@ static void ring_read_block(stereo_ring_t *r, AudioBufferList *outData, UInt32 f
 
     double avail = (double)wpos - r->read_pos;
     if (avail < (double)frameCount + 16.0) {
-        // Stream paused/stopped -> drain cleanly to silence and re-prime on resume
         for (UInt32 b = 0; b < outData->mNumberBuffers; b++) {
             memset(outData->mBuffers[b].mData, 0, outData->mBuffers[b].mDataByteSize);
         }
@@ -136,7 +153,6 @@ static void ring_read_block(stereo_ring_t *r, AudioBufferList *outData, UInt32 f
         avail = targetFill;
     }
 
-    // Gentle PI clock-drift compensation (±0.2% max)
     double error = avail - targetFill;
     double step = 1.0 + error * 0.000015;
     if (step < 0.998) step = 0.998;
@@ -176,26 +192,96 @@ static void ring_read_block(stereo_ring_t *r, AudioBufferList *outData, UInt32 f
     }
 }
 
+// MARK: - Tapped App Ring Buffer API
+
+void router_tap_clear_slot(int slot) {
+    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS) return;
+    uint64_t w = atomic_load_explicit(&gTapRings[slot].write_pos, memory_order_acquire);
+    atomic_store_explicit(&gTapRings[slot].read_pos, w, memory_order_release);
+}
+
+void router_tap_push_6ch(int slot, const float *interleaved_6ch, uint32_t frame_count) {
+    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS || !interleaved_6ch || frame_count == 0) return;
+    tap_ring_t *tr = &gTapRings[slot];
+    uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_relaxed);
+    for (uint32_t i = 0; i < frame_count; i++) {
+        uint32_t idx = (uint32_t)((w + i) & TAP_RING_MASK);
+        memcpy(&tr->samples[idx * 6], &interleaved_6ch[i * 6], sizeof(float) * 6);
+    }
+    atomic_store_explicit(&tr->write_pos, w + frame_count, memory_order_release);
+}
+
+static uint32_t tap_max_available(void) {
+    uint32_t maxA = 0;
+    for (int s = 0; s < RS_MAX_TAP_SLOTS; s++) {
+        uint64_t w = atomic_load_explicit(&gTapRings[s].write_pos, memory_order_acquire);
+        uint64_t r = atomic_load_explicit(&gTapRings[s].read_pos, memory_order_relaxed);
+        if (w > r) {
+            uint64_t diff = w - r;
+            if (diff > TAP_RING_FRAMES - 1024) {
+                r = w - 1024;
+                atomic_store_explicit(&gTapRings[s].read_pos, r, memory_order_release);
+                diff = 1024;
+            }
+            if ((uint32_t)diff > maxA) maxA = (uint32_t)diff;
+        }
+    }
+    return maxA;
+}
+
+static void tap_sum_into_6ch(float *sum6, uint32_t frameCount) {
+    memset(sum6, 0, sizeof(float) * 6 * frameCount);
+
+    for (int s = 0; s < RS_MAX_TAP_SLOTS; s++) {
+        tap_ring_t *tr = &gTapRings[s];
+        uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_acquire);
+        uint64_t r = atomic_load_explicit(&tr->read_pos, memory_order_relaxed);
+        if (w <= r) continue;
+
+        uint64_t avail = w - r;
+        if (avail > 4096) {
+            r = w - 1024;
+            avail = 1024;
+        }
+        uint32_t take = (avail < frameCount) ? (uint32_t)avail : frameCount;
+        for (uint32_t i = 0; i < take; i++) {
+            uint32_t idx = (uint32_t)((r + i) & TAP_RING_MASK);
+            for (int c = 0; c < 6; c++) {
+                sum6[i * 6 + c] += tr->samples[idx * 6 + c];
+            }
+        }
+        atomic_store_explicit(&tr->read_pos, r + take, memory_order_release);
+    }
+}
+
 // MARK: - DSP Matrix Processor (called from Pull Thread)
 
-static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsValid) {
-    float targetMaster = master_scalar_to_linear(
-        atomic_load_explicit(&gMasterVolScalar, memory_order_relaxed),
-        atomic_load_explicit(&gMasterMuted, memory_order_relaxed) != 0
-    );
-    float targetNommo = atomic_load_explicit(&gNommoGain, memory_order_relaxed);
-    float targetLevi  = atomic_load_explicit(&gLeviGain, memory_order_relaxed);
-    rs_mode_t mode    = (rs_mode_t)atomic_load_explicit(&gMode, memory_order_relaxed);
-    int testFrame     = atomic_load_explicit(&gTestToneFrame, memory_order_relaxed);
+static float gTapSum6[2048 * 6];
+
+static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsValid, bool mixTappedApps) {
+    if (frameCount > 2048) frameCount = 2048;
+
+    if (mixTappedApps) {
+        tap_sum_into_6ch(gTapSum6, frameCount);
+    }
+
+    float masterScalar = atomic_load_explicit(&gMasterVolScalar, memory_order_relaxed);
+    bool masterMuted   = (atomic_load_explicit(&gMasterMuted, memory_order_relaxed) != 0);
+    float targetMaster = master_scalar_to_linear(masterScalar, masterMuted);
+    float targetNommo  = atomic_load_explicit(&gNommoGain, memory_order_relaxed);
+    float targetLevi   = atomic_load_explicit(&gLeviGain, memory_order_relaxed);
+    rs_mode_t mode     = (rs_mode_t)atomic_load_explicit(&gMode, memory_order_relaxed);
+    int testFrame      = atomic_load_explicit(&gTestToneFrame, memory_order_relaxed);
 
     bool blockHasSurround = false;
-    if (inputIsValid && in) {
-        for (UInt32 i = 0; i < frameCount; i++) {
-            const float *f = &in[i * 6];
-            if (fabsf(f[2]) > 1e-4f || fabsf(f[3]) > 1e-4f || fabsf(f[4]) > 1e-4f || fabsf(f[5]) > 1e-4f) {
-                blockHasSurround = true;
-                break;
-            }
+    for (UInt32 i = 0; i < frameCount; i++) {
+        float c2 = (inputIsValid && in ? in[i * 6 + 2] : 0.0f) + (mixTappedApps ? gTapSum6[i * 6 + 2] : 0.0f);
+        float c3 = (inputIsValid && in ? in[i * 6 + 3] : 0.0f) + (mixTappedApps ? gTapSum6[i * 6 + 3] : 0.0f);
+        float c4 = (inputIsValid && in ? in[i * 6 + 4] : 0.0f) + (mixTappedApps ? gTapSum6[i * 6 + 4] : 0.0f);
+        float c5 = (inputIsValid && in ? in[i * 6 + 5] : 0.0f) + (mixTappedApps ? gTapSum6[i * 6 + 5] : 0.0f);
+        if (fabsf(c2) > 1e-4f || fabsf(c3) > 1e-4f || fabsf(c4) > 1e-4f || fabsf(c5) > 1e-4f) {
+            blockHasSurround = true;
+            break;
         }
     }
     if (blockHasSurround) {
@@ -210,7 +296,7 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
     uint64_t wNommo = atomic_load_explicit(&gRingNommo.write_pos, memory_order_relaxed);
     uint64_t wLevi  = atomic_load_explicit(&gRingLevi.write_pos, memory_order_relaxed);
 
-    const float smoothAlpha = 0.004f;
+    const float smoothAlpha = 0.0015f; // ~14ms silky volume ramp
     float blkPeakN = 0.0f;
     float blkPeakL = 0.0f;
 
@@ -219,6 +305,7 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
         gSmoothNommo  += (targetNommo  - gSmoothNommo)  * smoothAlpha;
         gSmoothLevi   += (targetLevi   - gSmoothLevi)   * smoothAlpha;
 
+        // Combine untouched apps + per-app-scaled tapped apps at unified 0 dB pre-master level
         float L = 0.0f, R = 0.0f, C = 0.0f, LFE = 0.0f, Ls = 0.0f, Rs = 0.0f;
         if (inputIsValid && in) {
             L   = in[i * 6 + 0];
@@ -227,6 +314,14 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
             LFE = in[i * 6 + 3];
             Ls  = in[i * 6 + 4];
             Rs  = in[i * 6 + 5];
+        }
+        if (mixTappedApps) {
+            L   += gTapSum6[i * 6 + 0];
+            R   += gTapSum6[i * 6 + 1];
+            C   += gTapSum6[i * 6 + 2];
+            LFE += gTapSum6[i * 6 + 3];
+            Ls  += gTapSum6[i * 6 + 4];
+            Rs  += gTapSum6[i * 6 + 5];
         }
 
         float nL = 0.0f, nR = 0.0f;
@@ -303,16 +398,17 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
             }
         }
 
-        float gN = gSmoothMaster * gSmoothNommo;
-        float gL = gSmoothMaster * gSmoothLevi;
-
-        // Pre-master channel-strip meter (active whenever master is unmuted & non-zero)
-        if (gSmoothMaster > 1e-4f) {
+        // Pre-master channel-strip LED meters (clean, zero division artifacts; goes dark when muted/0%)
+        if (gSmoothMaster > 1e-6f) {
             float mN = fmaxf(fabsf(nL * gSmoothNommo), fabsf(nR * gSmoothNommo));
             float mL = fmaxf(fabsf(lL * gSmoothLevi),  fabsf(lR * gSmoothLevi));
             if (mN > blkPeakN) blkPeakN = mN;
             if (mL > blkPeakL) blkPeakL = mL;
         }
+
+        // Supreme Master Volume applies uniformly to EVERY app (untapped + tapped!)
+        float gN = gSmoothMaster * gSmoothNommo;
+        float gL = gSmoothMaster * gSmoothLevi;
 
         ring_write_frame(&gRingNommo, wNommo++, soft_clip(nL * gN), soft_clip(nR * gN));
         ring_write_frame(&gRingLevi,  wLevi++,  soft_clip(lL * gL), soft_clip(lR * gL));
@@ -330,6 +426,44 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
     atomic_store_explicit(&gRingLevi.write_pos,  wLevi,  memory_order_release);
 }
 
+static void suspend_outputs_sync(void) {
+    if (pthread_mutex_trylock(&gCtrlMutex) != 0) return;
+    if (gRunning && !atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
+        if (gNommoDev != kAudioObjectUnknown && gNommoProc) {
+            AudioDeviceStop(gNommoDev, gNommoProc);
+        }
+        if (gLeviDev != kAudioObjectUnknown && gLeviProc) {
+            AudioDeviceStop(gLeviDev, gLeviProc);
+        }
+        atomic_store_explicit(&gOutputsSuspended, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&gCtrlMutex);
+}
+
+static void resume_outputs_sync(void) {
+    if (pthread_mutex_trylock(&gCtrlMutex) != 0) return;
+    if (gRunning && atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
+        ring_reset(&gRingNommo);
+        ring_reset(&gRingLevi);
+        if (gNommoDev != kAudioObjectUnknown && gNommoProc) {
+            AudioDeviceStart(gNommoDev, gNommoProc);
+        }
+        if (gLeviDev != kAudioObjectUnknown && gLeviProc) {
+            AudioDeviceStart(gLeviDev, gLeviProc);
+        }
+        atomic_store_explicit(&gOutputsSuspended, false, memory_order_release);
+    }
+    pthread_mutex_unlock(&gCtrlMutex);
+}
+
+static bool buffer_has_signal(const float *buf, uint32_t sampleCount) {
+    if (!buf) return false;
+    for (uint32_t i = 0; i < sampleCount; i++) {
+        if (fabsf(buf[i]) > 1e-5f) return true;
+    }
+    return false;
+}
+
 static void *pullThreadMain(void *arg) {
     (void)arg;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -340,9 +474,16 @@ static void *pullThreadMain(void *arg) {
         kAudioObjectPropertyElementMain
     };
 
+    struct mach_timebase_info tb;
+    mach_timebase_info(&tb);
+    uint64_t lastDriverNs = 0;
+    uint64_t lastAudibleNs = mach_absolute_time() * tb.numer / tb.denom;
+
     while (atomic_load_explicit(&gPullThreadRunning, memory_order_acquire)) {
         AudioDeviceID vdev = (AudioDeviceID)atomic_load_explicit(&gVirtualDevAtomic, memory_order_relaxed);
+        uint64_t nowNs = mach_absolute_time() * tb.numer / tb.denom;
         bool gotAudio = false;
+        bool hasAudibleSignal = false;
 
         if (vdev != kAudioObjectUnknown) {
             CFPropertyListRef plist = NULL;
@@ -355,7 +496,16 @@ static void *pullThreadMain(void *arg) {
                     UInt32 frames = (UInt32)(byteLen / (CFIndex)(6 * sizeof(float)));
                     if (frames > 0) {
                         const float *ptr = (const float *)CFDataGetBytePtr(data);
-                        process_dsp_frames(ptr, frames, true);
+                        if (buffer_has_signal(ptr, frames * 6) || tap_max_available() > 0) {
+                            hasAudibleSignal = true;
+                            if (atomic_load_explicit(&gOutputsSuspended, memory_order_acquire)) {
+                                resume_outputs_sync();
+                            }
+                        }
+                        if (!atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
+                            process_dsp_frames(ptr, frames, true, true);
+                        }
+                        lastDriverNs = nowNs;
                         gotAudio = true;
                     }
                 }
@@ -363,20 +513,46 @@ static void *pullThreadMain(void *arg) {
             }
         }
 
-        if (!gotAudio && atomic_load_explicit(&gTestToneFrame, memory_order_relaxed) >= 0) {
-            // Synthesize 240 frames (5ms at 48kHz) for test chime when no app is playing
-            process_dsp_frames(NULL, 240, false);
-            usleep(5000);
-        } else {
-            if (!gotAudio) {
-                // Decay LED meters smoothly to 0 during silence
-                float pN = atomic_load_explicit(&gPeakNommo, memory_order_relaxed) * 0.85f;
-                float pL = atomic_load_explicit(&gPeakLevi,  memory_order_relaxed) * 0.85f;
-                atomic_store_explicit(&gPeakNommo, pN < 1e-4f ? 0.0f : pN, memory_order_relaxed);
-                atomic_store_explicit(&gPeakLevi,  pL < 1e-4f ? 0.0f : pL, memory_order_relaxed);
+        // Only pull standalone tapped audio if RazerStage.driver is NOT actively clocking WriteMix
+        if (!gotAudio && (nowNs - lastDriverNs) > 40000000ULL) {
+            uint32_t tapAvail = tap_max_available();
+            if (tapAvail >= 256) {
+                if (tapAvail > 1024) tapAvail = 1024;
+                hasAudibleSignal = true;
+                if (atomic_load_explicit(&gOutputsSuspended, memory_order_acquire)) {
+                    resume_outputs_sync();
+                }
+                process_dsp_frames(NULL, tapAvail, false, true);
+                gotAudio = true;
             }
-            usleep(4000); // 4ms poll interval
         }
+
+        if (!gotAudio && atomic_load_explicit(&gTestToneFrame, memory_order_relaxed) >= 0) {
+            hasAudibleSignal = true;
+            if (atomic_load_explicit(&gOutputsSuspended, memory_order_acquire)) {
+                resume_outputs_sync();
+            }
+            process_dsp_frames(NULL, 240, false, false);
+            lastAudibleNs = nowNs;
+            usleep(5000);
+            continue;
+        }
+
+        if (hasAudibleSignal) {
+            lastAudibleNs = nowNs;
+        } else if (!atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed) &&
+                   (nowNs - lastAudibleNs) > IDLE_SUSPEND_NS) {
+            // Release hardware output streams after prolonged silence so Nommo Pro can auto-standby
+            suspend_outputs_sync();
+        }
+
+        if (!gotAudio && (nowNs - lastDriverNs) > 60000000ULL) {
+            float pN = atomic_load_explicit(&gPeakNommo, memory_order_relaxed) * 0.85f;
+            float pL = atomic_load_explicit(&gPeakLevi,  memory_order_relaxed) * 0.85f;
+            atomic_store_explicit(&gPeakNommo, pN < 1e-4f ? 0.0f : pN, memory_order_relaxed);
+            atomic_store_explicit(&gPeakLevi,  pL < 1e-4f ? 0.0f : pL, memory_order_relaxed);
+        }
+        usleep(atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed) ? 20000 : 4000);
     }
     return NULL;
 }
@@ -576,13 +752,16 @@ static void stop_io_locked(void) {
         AudioDeviceDestroyIOProcID(gLeviDev, gLeviProc);
         gLeviProc = NULL;
     }
+    atomic_store_explicit(&gOutputsSuspended, false, memory_order_release);
     gRunning = false;
 }
 
-static void scan_devices_locked(AudioDeviceID *outVirtual, AudioDeviceID *outNommo, AudioDeviceID *outLevi) {
+static void scan_devices_locked(AudioDeviceID *outVirtual, AudioDeviceID *outNommo,
+                                AudioDeviceID *outLevi, AudioDeviceID *outBuiltIn) {
     *outVirtual = kAudioObjectUnknown;
     *outNommo   = kAudioObjectUnknown;
     *outLevi    = kAudioObjectUnknown;
+    *outBuiltIn = kAudioObjectUnknown;
 
     AudioObjectPropertyAddress addr = {
         kAudioHardwarePropertyDevices,
@@ -612,12 +791,54 @@ static void scan_devices_locked(AudioDeviceID *outVirtual, AudioDeviceID *outNom
 
             if (strcmp(uid, LEVIATHAN_UID) == 0) {
                 *outLevi = devs[i];
+            } else if (strcmp(uid, BUILTIN_SPEAKER_UID) == 0) {
+                *outBuiltIn = devs[i];
             } else if (strstr(name, "Nommo") != NULL) {
                 *outNommo = devs[i];
             }
         }
     }
     free(devs);
+}
+
+static AudioDeviceID get_default_output_device(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof(dev);
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev);
+    return dev;
+}
+
+static bool set_default_output_device(AudioDeviceID dev) {
+    if (dev == kAudioObjectUnknown) return false;
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    return AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, sizeof(dev), &dev) == noErr;
+}
+
+static bool set_default_system_output_device(AudioDeviceID dev) {
+    if (dev == kAudioObjectUnknown) return false;
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultSystemOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    return AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, sizeof(dev), &dev) == noErr;
+}
+
+static void apply_alert_device_locked(void) {
+    if (gAlertUsesBuiltin && gBuiltInDev != kAudioObjectUnknown) {
+        set_default_system_output_device(gBuiltInDev);
+    } else if (gVirtualDev != kAudioObjectUnknown) {
+        set_default_system_output_device(gVirtualDev);
+    }
 }
 
 static void start_io_locked(void) {
@@ -652,6 +873,7 @@ static void start_io_locked(void) {
     }
 
     if (anyStarted) {
+        atomic_store_explicit(&gOutputsSuspended, false, memory_order_release);
         atomic_store_explicit(&gPullThreadRunning, true, memory_order_release);
         if (pthread_create(&gPullThread, NULL, pullThreadMain, NULL) == 0) {
             gPullThreadCreated = true;
@@ -663,28 +885,6 @@ static void start_io_locked(void) {
     } else {
         stop_io_locked();
     }
-}
-
-static AudioDeviceID get_default_output_device(void) {
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    AudioDeviceID dev = kAudioObjectUnknown;
-    UInt32 size = sizeof(dev);
-    AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev);
-    return dev;
-}
-
-static bool set_default_output_device(AudioDeviceID dev) {
-    if (dev == kAudioObjectUnknown) return false;
-    AudioObjectPropertyAddress addr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    return AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, sizeof(dev), &dev) == noErr;
 }
 
 // MARK: - Public API
@@ -706,16 +906,17 @@ bool router_init(rs_state_callback_t on_change) {
     AudioObjectAddPropertyListener(kAudioObjectSystemObject, &devAddr, systemDevicesListener, NULL);
     AudioObjectAddPropertyListener(kAudioObjectSystemObject, &defAddr, systemDevicesListener, NULL);
 
-    AudioDeviceID v = kAudioObjectUnknown, n = kAudioObjectUnknown, l = kAudioObjectUnknown;
-    scan_devices_locked(&v, &n, &l);
+    AudioDeviceID v = kAudioObjectUnknown, n = kAudioObjectUnknown, l = kAudioObjectUnknown, b = kAudioObjectUnknown;
+    scan_devices_locked(&v, &n, &l, &b);
     gVirtualDev = v;
     atomic_store_explicit(&gVirtualDevAtomic, v, memory_order_release);
     gNommoDev = n;
     gLeviDev = l;
+    gBuiltInDev = b;
 
     if (gVirtualDev != kAudioObjectUnknown) {
         attach_volume_listener(gVirtualDev);
-        Float32 safeVol = 0.45f;
+        Float32 safeVol = 0.25f; // 0.25^3 = -36 dB, gentle comfortable start volume
         AudioObjectPropertyAddress vAddr = {
             kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             kAudioDevicePropertyScopeOutput,
@@ -725,6 +926,7 @@ bool router_init(rs_state_callback_t on_change) {
         start_io_locked();
         if (gRunning) {
             set_default_output_device(gVirtualDev);
+            apply_alert_device_locked();
         }
     }
 
@@ -736,10 +938,10 @@ bool router_init(rs_state_callback_t on_change) {
 
 void router_refresh_devices(void) {
     pthread_mutex_lock(&gCtrlMutex);
-    AudioDeviceID v = kAudioObjectUnknown, n = kAudioObjectUnknown, l = kAudioObjectUnknown;
-    scan_devices_locked(&v, &n, &l);
+    AudioDeviceID v = kAudioObjectUnknown, n = kAudioObjectUnknown, l = kAudioObjectUnknown, b = kAudioObjectUnknown;
+    scan_devices_locked(&v, &n, &l, &b);
 
-    bool changed = (v != gVirtualDev || n != gNommoDev || l != gLeviDev);
+    bool changed = (v != gVirtualDev || n != gNommoDev || l != gLeviDev || b != gBuiltInDev);
     if (changed || (!gRunning && v != kAudioObjectUnknown && (n != kAudioObjectUnknown || l != kAudioObjectUnknown))) {
         bool wasRunning = gRunning;
         stop_io_locked();
@@ -748,11 +950,13 @@ void router_refresh_devices(void) {
         atomic_store_explicit(&gVirtualDevAtomic, v, memory_order_release);
         gNommoDev = n;
         gLeviDev = l;
+        gBuiltInDev = b;
         if (gVirtualDev != kAudioObjectUnknown) {
             attach_volume_listener(gVirtualDev);
             start_io_locked();
             if (!wasRunning && gRunning) {
                 set_default_output_device(gVirtualDev);
+                apply_alert_device_locked();
             }
         }
     }
@@ -789,8 +993,10 @@ void router_shutdown(bool restore_default_output) {
     if (restore_default_output && gVirtualDev != kAudioObjectUnknown && get_default_output_device() == gVirtualDev) {
         if (gNommoDev != kAudioObjectUnknown) {
             set_default_output_device(gNommoDev);
+            set_default_system_output_device(gNommoDev);
         } else if (gLeviDev != kAudioObjectUnknown) {
             set_default_output_device(gLeviDev);
+            set_default_system_output_device(gLeviDev);
         }
     }
 
@@ -802,6 +1008,7 @@ bool router_set_as_default_output(void) {
     bool ok = false;
     if (gVirtualDev != kAudioObjectUnknown) {
         ok = set_default_output_device(gVirtualDev);
+        apply_alert_device_locked();
     }
     pthread_mutex_unlock(&gCtrlMutex);
     notify_ui();
@@ -813,11 +1020,13 @@ rs_router_state_t router_get_state(void) {
     memset(&s, 0, sizeof(s));
 
     pthread_mutex_lock(&gCtrlMutex);
-    s.driver_present      = (gVirtualDev != kAudioObjectUnknown);
-    s.driver_is_default   = (gVirtualDev != kAudioObjectUnknown && get_default_output_device() == gVirtualDev);
-    s.nommo_connected     = (gNommoDev != kAudioObjectUnknown);
-    s.leviathan_connected = (gLeviDev != kAudioObjectUnknown);
-    s.running             = gRunning;
+    s.driver_present          = (gVirtualDev != kAudioObjectUnknown);
+    s.driver_is_default       = (gVirtualDev != kAudioObjectUnknown && get_default_output_device() == gVirtualDev);
+    s.nommo_connected         = (gNommoDev != kAudioObjectUnknown);
+    s.leviathan_connected     = (gLeviDev != kAudioObjectUnknown);
+    s.builtin_speaker_present = (gBuiltInDev != kAudioObjectUnknown);
+    s.alert_uses_builtin      = gAlertUsesBuiltin;
+    s.running                 = gRunning;
     pthread_mutex_unlock(&gCtrlMutex);
 
     s.surround_active = (atomic_load_explicit(&gSurroundActive, memory_order_relaxed) != 0);
@@ -897,4 +1106,61 @@ void router_set_delay_ms(float delay_ms) {
 
 void router_play_test_tone(void) {
     atomic_store_explicit(&gTestToneFrame, 0, memory_order_relaxed);
+}
+
+void router_set_alert_use_builtin_speaker(bool use_builtin) {
+    pthread_mutex_lock(&gCtrlMutex);
+    gAlertUsesBuiltin = use_builtin;
+    apply_alert_device_locked();
+    pthread_mutex_unlock(&gCtrlMutex);
+    notify_ui();
+}
+
+float router_get_system_alert_volume(void) {
+    Float32 vol = 0.5f;
+    UInt32 size = sizeof(vol);
+    if (AudioServicesGetProperty(kAudioServicesProperty_AlertVolume, 0, NULL, &size, &vol) == noErr) {
+        if (vol < 0.0f) vol = 0.0f;
+        if (vol > 1.0f) vol = 1.0f;
+        return vol;
+    }
+    CFPropertyListRef val = CFPreferencesCopyValue(
+        CFSTR("com.apple.sound.beep.volume"),
+        kCFPreferencesAnyApplication,
+        kCFPreferencesCurrentUser,
+        kCFPreferencesCurrentHost
+    );
+    if (val) {
+        if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)val, kCFNumberFloat32Type, &vol);
+        }
+        CFRelease(val);
+    }
+    return vol;
+}
+
+void router_set_system_alert_volume(float scalar) {
+    if (scalar < 0.0f) scalar = 0.0f;
+    if (scalar > 1.0f) scalar = 1.0f;
+
+    Float32 v = scalar;
+    AudioServicesSetProperty(kAudioServicesProperty_AlertVolume, 0, NULL, sizeof(v), &v);
+
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &v);
+    if (num) {
+        CFPreferencesSetValue(
+            CFSTR("com.apple.sound.beep.volume"),
+            num,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        );
+        CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        );
+        CFRelease(num);
+    }
+    notify_post("com.apple.sound.beep.volume");
 }

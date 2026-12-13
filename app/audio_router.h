@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define RS_MAX_TAP_SLOTS 8
+
 typedef enum {
     RS_MODE_CINEMA_31   = 0,
     RS_MODE_MUSIC_SYNC  = 1,
@@ -16,49 +18,46 @@ typedef struct {
     bool driver_is_default;
     bool nommo_connected;
     bool leviathan_connected;
+    bool builtin_speaker_present;
+    bool alert_uses_builtin;
     bool running;
-    bool surround_active;   // true when discrete 5.1 channels are receiving audio
+    bool surround_active;
 
-    float master_volume;    // 0.0 .. 1.0 (synced with macOS system volume on RazerStage)
+    float master_volume;    // 0.0 .. 1.0
     bool master_muted;
 
     float nommo_gain;       // 0.0 .. 1.5
     float leviathan_gain;   // 0.0 .. 1.5
-    float delay_ms;         // -60.0 .. +60.0 (negative delays Leviathan, positive delays Nommo)
+    float delay_ms;         // -60.0 .. +60.0
     rs_mode_t mode;
 
-    float peak_nommo;       // 0.0 .. 1.0 live level meter
-    float peak_leviathan;   // 0.0 .. 1.0 live level meter
+    float peak_nommo;       // 0.0 .. 1.0+
+    float peak_leviathan;   // 0.0 .. 1.0+
 } rs_router_state_t;
 
 typedef void (*rs_state_callback_t)(void);
 
-// Initialize CoreAudio listeners and start routing if driver is installed
 bool router_init(rs_state_callback_t on_change);
-
-// Stop routing and restore physical output nicely on quit
 void router_shutdown(bool restore_default_output);
-
-// Refresh devices / reconnect after hot-plug or wake
 void router_refresh_devices(void);
-
-// Make RazerStage virtual device the macOS default output device
 bool router_set_as_default_output(void);
-
-// Read current router state
 rs_router_state_t router_get_state(void);
 
-// Set macOS system volume (0..1) and mute on RazerStage virtual device
 void router_set_master_volume(float scalar);
 void router_set_master_mute(bool muted);
-
-// DSP parameters
 void router_set_mode(rs_mode_t mode);
 void router_set_nommo_gain(float gain);
 void router_set_leviathan_gain(float gain);
 void router_set_delay_ms(float delay_ms);
-
-// Play Left -> Center (Leviathan) -> Right -> Sync Chord test tone
 void router_play_test_tone(void);
+
+// System alert sound routing & volume
+void router_set_alert_use_builtin_speaker(bool use_builtin);
+float router_get_system_alert_volume(void);
+void router_set_system_alert_volume(float scalar);
+
+// Per-app Process Tap audio injection (48kHz interleaved 6ch float32)
+void router_tap_push_6ch(int slot, const float *interleaved_6ch, uint32_t frame_count);
+void router_tap_clear_slot(int slot);
 
 #endif
