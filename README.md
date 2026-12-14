@@ -31,7 +31,7 @@
 
 ## 快速安装（从 Release 安装）
 
-1. 在右侧 **Releases** 下载最新版 `RazerStage-v1.1.0-macOS-arm64.zip` 并解压。
+1. 在右侧 **Releases** 下载最新版 `RazerStage-v1.1.1-macOS-arm64.zip` 并解压。
 2. 在解压后的目录打开终端，依次运行：
    ```bash
    xattr -cr .
