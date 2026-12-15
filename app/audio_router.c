@@ -20,12 +20,16 @@
 #define kRazerStageProperty_AudioChunk ((AudioObjectPropertySelector)'rsbf')
 #define kAudioServicesProperty_AlertVolume ((AudioServicesPropertyID)'ssvl')
 
-#define SAMPLE_RATE   48000.0f
-#define RING_FRAMES   32768
-#define RING_MASK     (RING_FRAMES - 1)
-#define TAP_RING_FRAMES 16384
-#define TAP_RING_MASK   (TAP_RING_FRAMES - 1)
-#define BASE_FILL     1536.0 // ~32ms smooth jitter/drift buffer
+#define SAMPLE_RATE      48000.0f
+#define RING_FRAMES      16384        // 341 ms stereo float32 (~128 KB per speaker)
+#define RING_MASK        (RING_FRAMES - 1)
+#define TAP_RING_FRAMES  8192         // 170 ms 6ch float32 (~192 KB, dynamically allocated only while active)
+#define TAP_RING_MASK    (TAP_RING_FRAMES - 1)
+#define BASE_FILL        1536.0       // ~32 ms smooth jitter/drift buffer
+
+#define IDLE_SUSPEND_NS  (8ULL * 1000000000ULL) // 8s silence -> stop hardware streams & enter zero-CPU sleep
+#define ACTIVE_POLL_US   14000                  // ~71 Hz while audio is actively playing (vs 250 Hz before)
+#define SILENT_POLL_US   80000                  // ~12.5 Hz only if an app holds an open silent stream
 
 typedef struct {
     float samples[RING_FRAMES * 2]; // interleaved stereo
@@ -37,16 +41,22 @@ typedef struct {
 } stereo_ring_t;
 
 typedef struct {
-    float samples[TAP_RING_FRAMES * 6]; // interleaved 6ch from Process Tap
+    float *samples; // dynamically allocated [TAP_RING_FRAMES * 6] only when slot is in use
+    _Atomic bool active;
     _Atomic uint64_t write_pos;
     _Atomic uint64_t read_pos;
+    pthread_mutex_t mutex;
 } tap_ring_t;
 
 static stereo_ring_t gRingNommo;
 static stereo_ring_t gRingLevi;
 static tap_ring_t    gTapRings[RS_MAX_TAP_SLOTS];
+static bool          gTapMutexesInited = false;
 
 static pthread_mutex_t gCtrlMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gWakeMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  gWakeCond  = PTHREAD_COND_INITIALIZER;
+
 static rs_state_callback_t gOnChange = NULL;
 
 static AudioDeviceID gVirtualDev = kAudioObjectUnknown;
@@ -57,18 +67,20 @@ static AudioDeviceID gBuiltInDev = kAudioObjectUnknown;
 
 static AudioDeviceIOProcID gNommoProc = NULL;
 static AudioDeviceIOProcID gLeviProc  = NULL;
+static bool gNommoRunning = false;
+static bool gLeviRunning  = false;
 
 static pthread_t gPullThread;
 static bool gPullThreadCreated = false;
 static _Atomic bool gPullThreadRunning = false;
+static _Atomic bool gPullSleeping      = false;
+static _Atomic bool gVirtualIORunning  = false;
+static _Atomic bool gOutputsSuspended  = true;
 
 static bool gRunning = false;
-static _Atomic bool gOutputsSuspended = false;
 static bool gAlertUsesBuiltin = false;
-static bool gVolumeListenerAttached = false;
+static bool gVirtualListenersAttached = false;
 static AudioDeviceID gListenedVirtualDev = kAudioObjectUnknown;
-
-#define IDLE_SUSPEND_NS (35ULL * 60ULL * 1000000000ULL) // 35 min idle -> release USB stream so Nommo Pro auto-sleeps (~1h total)
 
 // Real-time atomic DSP parameters
 static _Atomic float    gMasterVolScalar = 0.25f;
@@ -91,6 +103,24 @@ static _Atomic float gPeakLevi  = 0.0f;
 static _Atomic int gTestToneFrame = -1;
 #define TEST_TONE_TOTAL_FRAMES (48000 * 3)
 
+static void notify_ui(void);
+
+static inline bool mode_needs_nommo(rs_mode_t m, bool testActive) {
+    if (testActive) return true;
+    return (m == RS_MODE_CINEMA_31 || m == RS_MODE_MUSIC_SYNC || m == RS_MODE_NOMMO_ONLY);
+}
+
+static inline bool mode_needs_levi(rs_mode_t m, bool testActive) {
+    if (testActive) return true;
+    return (m == RS_MODE_CINEMA_31 || m == RS_MODE_MUSIC_SYNC || m == RS_MODE_LEVI_ONLY);
+}
+
+static void wake_pull_thread(void) {
+    pthread_mutex_lock(&gWakeMutex);
+    pthread_cond_signal(&gWakeCond);
+    pthread_mutex_unlock(&gWakeMutex);
+}
+
 static inline float soft_clip(float x) {
     if (x > 0.98f) return 0.98f + 0.02f * tanhf((x - 0.98f) * 50.0f);
     if (x < -0.98f) return -0.98f + 0.02f * tanhf((x + 0.98f) * 50.0f);
@@ -100,7 +130,6 @@ static inline float soft_clip(float x) {
 static inline float master_scalar_to_linear(float scalar, bool muted) {
     if (muted || scalar <= 0.002f) return 0.0f;
     if (scalar >= 1.0f) return 1.0f;
-    // Smooth perceptual cubic curve (s^3): silky across 1%..100% and exact 1:1 match with CoreAudio Process Tap scaling
     return scalar * scalar * scalar;
 }
 
@@ -122,7 +151,7 @@ static void ring_read_block(stereo_ring_t *r, AudioBufferList *outData, UInt32 f
     uint64_t wpos = atomic_load_explicit(&r->write_pos, memory_order_acquire);
     double targetFill = BASE_FILL + (double)atomic_load_explicit(&r->target_delay_frames, memory_order_relaxed);
     if (targetFill < 512.0) targetFill = 512.0;
-    if (targetFill > 12000.0) targetFill = 12000.0;
+    if (targetFill > 10000.0) targetFill = 10000.0;
 
     if (!r->primed) {
         double availFromPos = (double)wpos - r->read_pos;
@@ -192,28 +221,81 @@ static void ring_read_block(stereo_ring_t *r, AudioBufferList *outData, UInt32 f
     }
 }
 
-// MARK: - Tapped App Ring Buffer API
+// MARK: - Dynamic Tapped App Ring Buffer API (Zero RAM when idle!)
+
+static void ensure_tap_mutexes_inited(void) {
+    if (gTapMutexesInited) return;
+    for (int i = 0; i < RS_MAX_TAP_SLOTS; i++) {
+        pthread_mutex_init(&gTapRings[i].mutex, NULL);
+        gTapRings[i].samples = NULL;
+        atomic_store_explicit(&gTapRings[i].active, false, memory_order_relaxed);
+        atomic_store_explicit(&gTapRings[i].write_pos, 0, memory_order_relaxed);
+        atomic_store_explicit(&gTapRings[i].read_pos, 0, memory_order_relaxed);
+    }
+    gTapMutexesInited = true;
+}
+
+void router_tap_alloc_slot(int slot) {
+    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS) return;
+    ensure_tap_mutexes_inited();
+    tap_ring_t *tr = &gTapRings[slot];
+    pthread_mutex_lock(&tr->mutex);
+    if (!tr->samples) {
+        tr->samples = (float *)calloc(TAP_RING_FRAMES * 6, sizeof(float));
+    }
+    atomic_store_explicit(&tr->write_pos, 0, memory_order_relaxed);
+    atomic_store_explicit(&tr->read_pos, 0, memory_order_relaxed);
+    atomic_store_explicit(&tr->active, tr->samples != NULL, memory_order_release);
+    pthread_mutex_unlock(&tr->mutex);
+}
+
+void router_tap_free_slot(int slot) {
+    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS || !gTapMutexesInited) return;
+    tap_ring_t *tr = &gTapRings[slot];
+    pthread_mutex_lock(&tr->mutex);
+    atomic_store_explicit(&tr->active, false, memory_order_release);
+    if (tr->samples) {
+        free(tr->samples);
+        tr->samples = NULL;
+    }
+    atomic_store_explicit(&tr->write_pos, 0, memory_order_relaxed);
+    atomic_store_explicit(&tr->read_pos, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&tr->mutex);
+}
 
 void router_tap_clear_slot(int slot) {
-    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS) return;
-    uint64_t w = atomic_load_explicit(&gTapRings[slot].write_pos, memory_order_acquire);
-    atomic_store_explicit(&gTapRings[slot].read_pos, w, memory_order_release);
+    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS || !gTapMutexesInited) return;
+    tap_ring_t *tr = &gTapRings[slot];
+    uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_acquire);
+    atomic_store_explicit(&tr->read_pos, w, memory_order_release);
 }
 
 void router_tap_push_6ch(int slot, const float *interleaved_6ch, uint32_t frame_count) {
-    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS || !interleaved_6ch || frame_count == 0) return;
+    if (slot < 0 || slot >= RS_MAX_TAP_SLOTS || !interleaved_6ch || frame_count == 0 || !gTapMutexesInited) return;
     tap_ring_t *tr = &gTapRings[slot];
-    uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_relaxed);
-    for (uint32_t i = 0; i < frame_count; i++) {
-        uint32_t idx = (uint32_t)((w + i) & TAP_RING_MASK);
-        memcpy(&tr->samples[idx * 6], &interleaved_6ch[i * 6], sizeof(float) * 6);
+    if (!atomic_load_explicit(&tr->active, memory_order_acquire)) return;
+
+    pthread_mutex_lock(&tr->mutex);
+    if (tr->samples) {
+        uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_relaxed);
+        for (uint32_t i = 0; i < frame_count; i++) {
+            uint32_t idx = (uint32_t)((w + i) & TAP_RING_MASK);
+            memcpy(&tr->samples[idx * 6], &interleaved_6ch[i * 6], sizeof(float) * 6);
+        }
+        atomic_store_explicit(&tr->write_pos, w + frame_count, memory_order_release);
     }
-    atomic_store_explicit(&tr->write_pos, w + frame_count, memory_order_release);
+    pthread_mutex_unlock(&tr->mutex);
+
+    if (atomic_load_explicit(&gPullSleeping, memory_order_acquire)) {
+        wake_pull_thread();
+    }
 }
 
 static uint32_t tap_max_available(void) {
+    if (!gTapMutexesInited) return 0;
     uint32_t maxA = 0;
     for (int s = 0; s < RS_MAX_TAP_SLOTS; s++) {
+        if (!atomic_load_explicit(&gTapRings[s].active, memory_order_acquire)) continue;
         uint64_t w = atomic_load_explicit(&gTapRings[s].write_pos, memory_order_acquire);
         uint64_t r = atomic_load_explicit(&gTapRings[s].read_pos, memory_order_relaxed);
         if (w > r) {
@@ -229,28 +311,61 @@ static uint32_t tap_max_available(void) {
     return maxA;
 }
 
-static void tap_sum_into_6ch(float *sum6, uint32_t frameCount) {
-    memset(sum6, 0, sizeof(float) * 6 * frameCount);
-
+static bool tap_has_audible_signal(void) {
+    if (!gTapMutexesInited) return false;
     for (int s = 0; s < RS_MAX_TAP_SLOTS; s++) {
+        if (!atomic_load_explicit(&gTapRings[s].active, memory_order_acquire)) continue;
         tap_ring_t *tr = &gTapRings[s];
-        uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_acquire);
-        uint64_t r = atomic_load_explicit(&tr->read_pos, memory_order_relaxed);
-        if (w <= r) continue;
-
-        uint64_t avail = w - r;
-        if (avail > 4096) {
-            r = w - 1024;
-            avail = 1024;
-        }
-        uint32_t take = (avail < frameCount) ? (uint32_t)avail : frameCount;
-        for (uint32_t i = 0; i < take; i++) {
-            uint32_t idx = (uint32_t)((r + i) & TAP_RING_MASK);
-            for (int c = 0; c < 6; c++) {
-                sum6[i * 6 + c] += tr->samples[idx * 6 + c];
+        pthread_mutex_lock(&tr->mutex);
+        bool audible = false;
+        if (tr->samples) {
+            uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_acquire);
+            uint64_t r = atomic_load_explicit(&tr->read_pos, memory_order_relaxed);
+            uint64_t avail = (w > r) ? (w - r) : 0;
+            if (avail > 1024) avail = 1024;
+            for (uint64_t i = 0; i < avail; i++) {
+                uint32_t idx = (uint32_t)((r + i) & TAP_RING_MASK);
+                const float *f = &tr->samples[idx * 6];
+                if (fabsf(f[0]) > 1e-5f || fabsf(f[1]) > 1e-5f || fabsf(f[2]) > 1e-5f) {
+                    audible = true;
+                    break;
+                }
             }
         }
-        atomic_store_explicit(&tr->read_pos, r + take, memory_order_release);
+        pthread_mutex_unlock(&tr->mutex);
+        if (audible) return true;
+    }
+    return false;
+}
+
+static void tap_sum_into_6ch(float *sum6, uint32_t frameCount) {
+    memset(sum6, 0, sizeof(float) * 6 * frameCount);
+    if (!gTapMutexesInited) return;
+
+    for (int s = 0; s < RS_MAX_TAP_SLOTS; s++) {
+        if (!atomic_load_explicit(&gTapRings[s].active, memory_order_acquire)) continue;
+        tap_ring_t *tr = &gTapRings[s];
+        pthread_mutex_lock(&tr->mutex);
+        if (tr->samples) {
+            uint64_t w = atomic_load_explicit(&tr->write_pos, memory_order_acquire);
+            uint64_t r = atomic_load_explicit(&tr->read_pos, memory_order_relaxed);
+            if (w > r) {
+                uint64_t avail = w - r;
+                if (avail > 4096) {
+                    r = w - 1024;
+                    avail = 1024;
+                }
+                uint32_t take = (avail < frameCount) ? (uint32_t)avail : frameCount;
+                for (uint32_t i = 0; i < take; i++) {
+                    uint32_t idx = (uint32_t)((r + i) & TAP_RING_MASK);
+                    for (int c = 0; c < 6; c++) {
+                        sum6[i * 6 + c] += tr->samples[idx * 6 + c];
+                    }
+                }
+                atomic_store_explicit(&tr->read_pos, r + take, memory_order_release);
+            }
+        }
+        pthread_mutex_unlock(&tr->mutex);
     }
 }
 
@@ -272,6 +387,10 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
     float targetLevi   = atomic_load_explicit(&gLeviGain, memory_order_relaxed);
     rs_mode_t mode     = (rs_mode_t)atomic_load_explicit(&gMode, memory_order_relaxed);
     int testFrame      = atomic_load_explicit(&gTestToneFrame, memory_order_relaxed);
+    bool testActive    = (testFrame >= 0 && testFrame < TEST_TONE_TOTAL_FRAMES);
+
+    bool needNommo = mode_needs_nommo(mode, testActive);
+    bool needLevi  = mode_needs_levi(mode, testActive);
 
     bool blockHasSurround = false;
     for (UInt32 i = 0; i < frameCount; i++) {
@@ -305,7 +424,6 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
         gSmoothNommo  += (targetNommo  - gSmoothNommo)  * smoothAlpha;
         gSmoothLevi   += (targetLevi   - gSmoothLevi)   * smoothAlpha;
 
-        // Combine untouched apps + per-app-scaled tapped apps at unified 0 dB pre-master level
         float L = 0.0f, R = 0.0f, C = 0.0f, LFE = 0.0f, Ls = 0.0f, Rs = 0.0f;
         if (inputIsValid && in) {
             L   = in[i * 6 + 0];
@@ -398,68 +516,132 @@ static void process_dsp_frames(const float *in, UInt32 frameCount, bool inputIsV
             }
         }
 
-        // Pre-master channel-strip LED meters (clean, zero division artifacts; goes dark when muted/0%)
         if (gSmoothMaster > 1e-6f) {
-            float mN = fmaxf(fabsf(nL * gSmoothNommo), fabsf(nR * gSmoothNommo));
-            float mL = fmaxf(fabsf(lL * gSmoothLevi),  fabsf(lR * gSmoothLevi));
-            if (mN > blkPeakN) blkPeakN = mN;
-            if (mL > blkPeakL) blkPeakL = mL;
+            if (needNommo) {
+                float mN = fmaxf(fabsf(nL * gSmoothNommo), fabsf(nR * gSmoothNommo));
+                if (mN > blkPeakN) blkPeakN = mN;
+            }
+            if (needLevi) {
+                float mL = fmaxf(fabsf(lL * gSmoothLevi), fabsf(lR * gSmoothLevi));
+                if (mL > blkPeakL) blkPeakL = mL;
+            }
         }
 
-        // Supreme Master Volume applies uniformly to EVERY app (untapped + tapped!)
-        float gN = gSmoothMaster * gSmoothNommo;
-        float gL = gSmoothMaster * gSmoothLevi;
-
-        ring_write_frame(&gRingNommo, wNommo++, soft_clip(nL * gN), soft_clip(nR * gN));
-        ring_write_frame(&gRingLevi,  wLevi++,  soft_clip(lL * gL), soft_clip(lR * gL));
+        if (needNommo) {
+            float gN = gSmoothMaster * gSmoothNommo;
+            ring_write_frame(&gRingNommo, wNommo++, soft_clip(nL * gN), soft_clip(nR * gN));
+        }
+        if (needLevi) {
+            float gL = gSmoothMaster * gSmoothLevi;
+            ring_write_frame(&gRingLevi, wLevi++, soft_clip(lL * gL), soft_clip(lR * gL));
+        }
     }
 
     float prevN = atomic_load_explicit(&gPeakNommo, memory_order_relaxed);
     float prevL = atomic_load_explicit(&gPeakLevi,  memory_order_relaxed);
-    atomic_store_explicit(&gPeakNommo, (blkPeakN > prevN) ? blkPeakN : (prevN * 0.82f + blkPeakN * 0.18f), memory_order_relaxed);
-    atomic_store_explicit(&gPeakLevi,  (blkPeakL > prevL) ? blkPeakL : (prevL * 0.82f + blkPeakL * 0.18f), memory_order_relaxed);
+    atomic_store_explicit(&gPeakNommo, needNommo ? ((blkPeakN > prevN) ? blkPeakN : (prevN * 0.82f + blkPeakN * 0.18f)) : 0.0f, memory_order_relaxed);
+    atomic_store_explicit(&gPeakLevi,  needLevi  ? ((blkPeakL > prevL) ? blkPeakL : (prevL * 0.82f + blkPeakL * 0.18f)) : 0.0f, memory_order_relaxed);
 
     if (testFrame != atomic_load_explicit(&gTestToneFrame, memory_order_relaxed)) {
         atomic_store_explicit(&gTestToneFrame, testFrame, memory_order_relaxed);
     }
-    atomic_store_explicit(&gRingNommo.write_pos, wNommo, memory_order_release);
-    atomic_store_explicit(&gRingLevi.write_pos,  wLevi,  memory_order_release);
+    if (needNommo) {
+        atomic_store_explicit(&gRingNommo.write_pos, wNommo, memory_order_release);
+    }
+    if (needLevi) {
+        atomic_store_explicit(&gRingLevi.write_pos, wLevi, memory_order_release);
+    }
+}
+
+// MARK: - Per-Mode Hardware Stream Control (Only run the speaker(s) actually needed!)
+
+static void sync_streams_for_mode_locked(bool testActive) {
+    if (!gRunning || atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) return;
+    rs_mode_t mode = (rs_mode_t)atomic_load_explicit(&gMode, memory_order_relaxed);
+    bool wantNommo = mode_needs_nommo(mode, testActive);
+    bool wantLevi  = mode_needs_levi(mode, testActive);
+
+    if (gNommoDev != kAudioObjectUnknown && gNommoProc) {
+        if (wantNommo && !gNommoRunning) {
+            ring_reset(&gRingNommo);
+            if (AudioDeviceStart(gNommoDev, gNommoProc) == noErr) {
+                gNommoRunning = true;
+            }
+        } else if (!wantNommo && gNommoRunning) {
+            AudioDeviceStop(gNommoDev, gNommoProc);
+            gNommoRunning = false;
+            atomic_store_explicit(&gPeakNommo, 0.0f, memory_order_relaxed);
+        }
+    }
+
+    if (gLeviDev != kAudioObjectUnknown && gLeviProc) {
+        if (wantLevi && !gLeviRunning) {
+            ring_reset(&gRingLevi);
+            if (AudioDeviceStart(gLeviDev, gLeviProc) == noErr) {
+                gLeviRunning = true;
+            }
+        } else if (!wantLevi && gLeviRunning) {
+            AudioDeviceStop(gLeviDev, gLeviProc);
+            gLeviRunning = false;
+            atomic_store_explicit(&gPeakLevi, 0.0f, memory_order_relaxed);
+        }
+    }
 }
 
 static void suspend_outputs_sync(void) {
     if (pthread_mutex_trylock(&gCtrlMutex) != 0) return;
+    bool changed = false;
     if (gRunning && !atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
-        if (gNommoDev != kAudioObjectUnknown && gNommoProc) {
+        if (gNommoDev != kAudioObjectUnknown && gNommoProc && gNommoRunning) {
             AudioDeviceStop(gNommoDev, gNommoProc);
+            gNommoRunning = false;
         }
-        if (gLeviDev != kAudioObjectUnknown && gLeviProc) {
+        if (gLeviDev != kAudioObjectUnknown && gLeviProc && gLeviRunning) {
             AudioDeviceStop(gLeviDev, gLeviProc);
+            gLeviRunning = false;
         }
+        atomic_store_explicit(&gPeakNommo, 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&gPeakLevi,  0.0f, memory_order_relaxed);
         atomic_store_explicit(&gOutputsSuspended, true, memory_order_release);
+        changed = true;
     }
     pthread_mutex_unlock(&gCtrlMutex);
+    if (changed) notify_ui();
 }
 
-static void resume_outputs_sync(void) {
+static void resume_outputs_sync(bool testActive) {
     if (pthread_mutex_trylock(&gCtrlMutex) != 0) return;
-    if (gRunning && atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
-        ring_reset(&gRingNommo);
-        ring_reset(&gRingLevi);
-        if (gNommoDev != kAudioObjectUnknown && gNommoProc) {
-            AudioDeviceStart(gNommoDev, gNommoProc);
+    bool changed = false;
+    if (gRunning) {
+        if (atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
+            atomic_store_explicit(&gOutputsSuspended, false, memory_order_release);
+            changed = true;
         }
-        if (gLeviDev != kAudioObjectUnknown && gLeviProc) {
-            AudioDeviceStart(gLeviDev, gLeviProc);
-        }
-        atomic_store_explicit(&gOutputsSuspended, false, memory_order_release);
+        sync_streams_for_mode_locked(testActive);
     }
     pthread_mutex_unlock(&gCtrlMutex);
+    if (changed) notify_ui();
 }
 
 static bool buffer_has_signal(const float *buf, uint32_t sampleCount) {
     if (!buf) return false;
     for (uint32_t i = 0; i < sampleCount; i++) {
         if (fabsf(buf[i]) > 1e-5f) return true;
+    }
+    return false;
+}
+
+static bool query_device_running_somewhere(AudioDeviceID dev) {
+    if (dev == kAudioObjectUnknown) return false;
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 val = 0;
+    UInt32 sz = sizeof(val);
+    if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &sz, &val) == noErr) {
+        return val != 0;
     }
     return false;
 }
@@ -477,15 +659,39 @@ static void *pullThreadMain(void *arg) {
     struct mach_timebase_info tb;
     mach_timebase_info(&tb);
     uint64_t lastDriverNs = 0;
+    uint64_t lastDriverActiveNs = 0;
     uint64_t lastAudibleNs = mach_absolute_time() * tb.numer / tb.denom;
+    bool prevTestActive = false;
 
     while (atomic_load_explicit(&gPullThreadRunning, memory_order_acquire)) {
         AudioDeviceID vdev = (AudioDeviceID)atomic_load_explicit(&gVirtualDevAtomic, memory_order_relaxed);
         uint64_t nowNs = mach_absolute_time() * tb.numer / tb.denom;
+        bool virtRunning = atomic_load_explicit(&gVirtualIORunning, memory_order_acquire);
+        int testFrameNow = atomic_load_explicit(&gTestToneFrame, memory_order_relaxed);
+        bool testActive  = (testFrameNow >= 0 && testFrameNow < TEST_TONE_TOTAL_FRAMES);
+
+        if (virtRunning) {
+            lastDriverActiveNs = nowNs;
+        }
+
+        // Re-sync streams right after test tone ends (e.g., stop Nommo again if in LEVI_ONLY mode)
+        if (prevTestActive && !testActive) {
+            if (pthread_mutex_trylock(&gCtrlMutex) == 0) {
+                sync_streams_for_mode_locked(false);
+                pthread_mutex_unlock(&gCtrlMutex);
+            }
+        }
+        prevTestActive = testActive;
+
         bool gotAudio = false;
         bool hasAudibleSignal = false;
+        bool needMoreChunks = false;
 
-        if (vdev != kAudioObjectUnknown) {
+        // Only query virtual driver via XPC when CoreAudio reports active IO (or 200ms drain tail)
+        bool shouldPullDriver = (vdev != kAudioObjectUnknown) &&
+                                (virtRunning || (lastDriverActiveNs > 0 && (nowNs - lastDriverActiveNs) < 200000000ULL));
+
+        if (shouldPullDriver) {
             CFPropertyListRef plist = NULL;
             UInt32 size = sizeof(plist);
             OSStatus st = AudioObjectGetPropertyData(vdev, &chunkAddr, 0, NULL, &size, &plist);
@@ -496,10 +702,10 @@ static void *pullThreadMain(void *arg) {
                     UInt32 frames = (UInt32)(byteLen / (CFIndex)(6 * sizeof(float)));
                     if (frames > 0) {
                         const float *ptr = (const float *)CFDataGetBytePtr(data);
-                        if (buffer_has_signal(ptr, frames * 6) || tap_max_available() > 0) {
+                        if (buffer_has_signal(ptr, frames * 6) || tap_has_audible_signal()) {
                             hasAudibleSignal = true;
                             if (atomic_load_explicit(&gOutputsSuspended, memory_order_acquire)) {
-                                resume_outputs_sync();
+                                resume_outputs_sync(testActive);
                             }
                         }
                         if (!atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
@@ -507,34 +713,40 @@ static void *pullThreadMain(void *arg) {
                         }
                         lastDriverNs = nowNs;
                         gotAudio = true;
+                        if (frames >= 2048) needMoreChunks = true;
                     }
                 }
                 CFRelease(plist);
             }
         }
 
-        // Only pull standalone tapped audio if RazerStage.driver is NOT actively clocking WriteMix
+        // Pull standalone tapped audio if virtual driver isn't actively clocking WriteMix
         if (!gotAudio && (nowNs - lastDriverNs) > 40000000ULL) {
             uint32_t tapAvail = tap_max_available();
             if (tapAvail >= 256) {
                 if (tapAvail > 1024) tapAvail = 1024;
-                hasAudibleSignal = true;
-                if (atomic_load_explicit(&gOutputsSuspended, memory_order_acquire)) {
-                    resume_outputs_sync();
+                if (tap_has_audible_signal()) {
+                    hasAudibleSignal = true;
+                    if (atomic_load_explicit(&gOutputsSuspended, memory_order_acquire)) {
+                        resume_outputs_sync(testActive);
+                    }
                 }
-                process_dsp_frames(NULL, tapAvail, false, true);
+                if (!atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed)) {
+                    process_dsp_frames(NULL, tapAvail, false, true);
+                } else {
+                    // Drain silent tap frames so tap ring doesn't stall
+                    tap_sum_into_6ch(gTapSum6, tapAvail);
+                }
                 gotAudio = true;
             }
         }
 
-        if (!gotAudio && atomic_load_explicit(&gTestToneFrame, memory_order_relaxed) >= 0) {
+        if (!gotAudio && testActive) {
             hasAudibleSignal = true;
-            if (atomic_load_explicit(&gOutputsSuspended, memory_order_acquire)) {
-                resume_outputs_sync();
-            }
-            process_dsp_frames(NULL, 240, false, false);
+            resume_outputs_sync(true);
+            process_dsp_frames(NULL, 480, false, false);
             lastAudibleNs = nowNs;
-            usleep(5000);
+            usleep(10000);
             continue;
         }
 
@@ -542,7 +754,7 @@ static void *pullThreadMain(void *arg) {
             lastAudibleNs = nowNs;
         } else if (!atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed) &&
                    (nowNs - lastAudibleNs) > IDLE_SUSPEND_NS) {
-            // Release hardware output streams after prolonged silence so Nommo Pro can auto-standby
+            // Stop hardware streams after 8s of silence -> frees USB/3.5mm RT callbacks & lets Nommo Pro standby
             suspend_outputs_sync();
         }
 
@@ -552,7 +764,36 @@ static void *pullThreadMain(void *arg) {
             atomic_store_explicit(&gPeakNommo, pN < 1e-4f ? 0.0f : pN, memory_order_relaxed);
             atomic_store_explicit(&gPeakLevi,  pL < 1e-4f ? 0.0f : pL, memory_order_relaxed);
         }
-        usleep(atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed) ? 20000 : 4000);
+
+        if (needMoreChunks) {
+            continue;
+        }
+
+        bool suspended = atomic_load_explicit(&gOutputsSuspended, memory_order_acquire);
+        bool canDeepSleep = suspended &&
+                            !atomic_load_explicit(&gVirtualIORunning, memory_order_acquire) &&
+                            (lastDriverActiveNs == 0 || (nowNs - lastDriverActiveNs) >= 200000000ULL) &&
+                            tap_max_available() == 0 &&
+                            atomic_load_explicit(&gTestToneFrame, memory_order_relaxed) < 0;
+
+        if (canDeepSleep) {
+            // TRUE ZERO-CPU EVENT-DRIVEN SLEEP (0 XPC calls/sec, 0 wakeups/sec!)
+            pthread_mutex_lock(&gWakeMutex);
+            atomic_store_explicit(&gPullSleeping, true, memory_order_release);
+            // Re-check wakeup conditions under lock to prevent lost wakeups
+            bool stillIdle = atomic_load_explicit(&gPullThreadRunning, memory_order_acquire) &&
+                             !atomic_load_explicit(&gVirtualIORunning, memory_order_acquire) &&
+                             tap_max_available() == 0 &&
+                             atomic_load_explicit(&gTestToneFrame, memory_order_relaxed) < 0;
+            if (stillIdle) {
+                pthread_cond_wait(&gWakeCond, &gWakeMutex);
+            }
+            atomic_store_explicit(&gPullSleeping, false, memory_order_release);
+            pthread_mutex_unlock(&gWakeMutex);
+            continue;
+        }
+
+        usleep(suspended ? SILENT_POLL_US : ACTIVE_POLL_US);
     }
     return NULL;
 }
@@ -616,15 +857,26 @@ static int get_output_channel_count(AudioDeviceID dev) {
     return total;
 }
 
-static void set_device_sample_rate_48k(AudioDeviceID dev) {
+static void configure_hardware_device(AudioDeviceID dev) {
     if (dev == kAudioObjectUnknown) return;
-    AudioObjectPropertyAddress addr = {
+    AudioObjectPropertyAddress srAddr = {
         kAudioDevicePropertyNominalSampleRate,
         kAudioObjectPropertyScopeGlobal,
         kAudioObjectPropertyElementMain
     };
     Float64 sr = 48000.0;
-    AudioObjectSetPropertyData(dev, &addr, 0, NULL, sizeof(sr), &sr);
+    AudioObjectSetPropertyData(dev, &srAddr, 0, NULL, sizeof(sr), &sr);
+
+    // Use 512-frame (~10.67 ms) IO buffers to minimize RT callback wakeups without adding perceptible latency
+    AudioObjectPropertyAddress bfAddr = {
+        kAudioDevicePropertyBufferFrameSize,
+        kAudioDevicePropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectHasProperty(dev, &bfAddr)) {
+        UInt32 frames = 512;
+        AudioObjectSetPropertyData(dev, &bfAddr, 0, NULL, sizeof(frames), &frames);
+    }
 }
 
 static void set_device_hardware_volume(AudioDeviceID dev, float scalar) {
@@ -690,6 +942,16 @@ static OSStatus virtualVolumeListener(AudioObjectID oid, UInt32 nAddr, const Aud
     return noErr;
 }
 
+static OSStatus virtualRunningListener(AudioObjectID oid, UInt32 nAddr, const AudioObjectPropertyAddress *addrs, void *ctx) {
+    (void)nAddr; (void)addrs; (void)ctx;
+    bool running = query_device_running_somewhere(oid);
+    atomic_store_explicit(&gVirtualIORunning, running, memory_order_release);
+    if (running) {
+        wake_pull_thread();
+    }
+    return noErr;
+}
+
 static OSStatus systemDevicesListener(AudioObjectID oid, UInt32 nAddr, const AudioObjectPropertyAddress *addrs, void *ctx) {
     (void)oid; (void)nAddr; (void)addrs; (void)ctx;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -698,8 +960,8 @@ static OSStatus systemDevicesListener(AudioObjectID oid, UInt32 nAddr, const Aud
     return noErr;
 }
 
-static void detach_volume_listener(void) {
-    if (gVolumeListenerAttached && gListenedVirtualDev != kAudioObjectUnknown) {
+static void detach_virtual_listeners(void) {
+    if (gVirtualListenersAttached && gListenedVirtualDev != kAudioObjectUnknown) {
         AudioObjectPropertyAddress vAddr = {
             kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             kAudioDevicePropertyScopeOutput,
@@ -710,15 +972,21 @@ static void detach_volume_listener(void) {
             kAudioDevicePropertyScopeOutput,
             kAudioObjectPropertyElementMain
         };
+        AudioObjectPropertyAddress rAddr = {
+            kAudioDevicePropertyDeviceIsRunningSomewhere,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
         AudioObjectRemovePropertyListener(gListenedVirtualDev, &vAddr, virtualVolumeListener, NULL);
         AudioObjectRemovePropertyListener(gListenedVirtualDev, &mAddr, virtualVolumeListener, NULL);
-        gVolumeListenerAttached = false;
+        AudioObjectRemovePropertyListener(gListenedVirtualDev, &rAddr, virtualRunningListener, NULL);
+        gVirtualListenersAttached = false;
         gListenedVirtualDev = kAudioObjectUnknown;
     }
 }
 
-static void attach_volume_listener(AudioDeviceID vdev) {
-    detach_volume_listener();
+static void attach_virtual_listeners(AudioDeviceID vdev) {
+    detach_virtual_listeners();
     if (vdev == kAudioObjectUnknown) return;
     AudioObjectPropertyAddress vAddr = {
         kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
@@ -730,29 +998,44 @@ static void attach_volume_listener(AudioDeviceID vdev) {
         kAudioDevicePropertyScopeOutput,
         kAudioObjectPropertyElementMain
     };
+    AudioObjectPropertyAddress rAddr = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
     AudioObjectAddPropertyListener(vdev, &vAddr, virtualVolumeListener, NULL);
     AudioObjectAddPropertyListener(vdev, &mAddr, virtualVolumeListener, NULL);
+    AudioObjectAddPropertyListener(vdev, &rAddr, virtualRunningListener, NULL);
+    atomic_store_explicit(&gVirtualIORunning, query_device_running_somewhere(vdev), memory_order_release);
     gListenedVirtualDev = vdev;
-    gVolumeListenerAttached = true;
+    gVirtualListenersAttached = true;
 }
 
 static void stop_io_locked(void) {
     if (gPullThreadCreated) {
         atomic_store_explicit(&gPullThreadRunning, false, memory_order_release);
+        wake_pull_thread();
         pthread_join(gPullThread, NULL);
         gPullThreadCreated = false;
     }
     if (gNommoDev != kAudioObjectUnknown && gNommoProc) {
-        AudioDeviceStop(gNommoDev, gNommoProc);
+        if (gNommoRunning) {
+            AudioDeviceStop(gNommoDev, gNommoProc);
+            gNommoRunning = false;
+        }
         AudioDeviceDestroyIOProcID(gNommoDev, gNommoProc);
         gNommoProc = NULL;
     }
     if (gLeviDev != kAudioObjectUnknown && gLeviProc) {
-        AudioDeviceStop(gLeviDev, gLeviProc);
+        if (gLeviRunning) {
+            AudioDeviceStop(gLeviDev, gLeviProc);
+            gLeviRunning = false;
+        }
         AudioDeviceDestroyIOProcID(gLeviDev, gLeviProc);
         gLeviProc = NULL;
     }
-    atomic_store_explicit(&gOutputsSuspended, false, memory_order_release);
+    atomic_store_explicit(&gOutputsSuspended, true, memory_order_release);
+    atomic_store_explicit(&gPullSleeping, false, memory_order_release);
     gRunning = false;
 }
 
@@ -849,35 +1132,41 @@ static void start_io_locked(void) {
     ring_reset(&gRingLevi);
 
     if (gNommoDev != kAudioObjectUnknown) {
-        set_device_sample_rate_48k(gNommoDev);
+        configure_hardware_device(gNommoDev);
         set_device_hardware_volume(gNommoDev, 1.0f);
     }
     if (gLeviDev != kAudioObjectUnknown) {
-        set_device_sample_rate_48k(gLeviDev);
+        configure_hardware_device(gLeviDev);
         set_device_hardware_volume(gLeviDev, 1.0f);
     }
 
     sync_master_from_virtual_device(gVirtualDev);
     atomic_store_explicit(&gVirtualDevAtomic, gVirtualDev, memory_order_release);
 
-    bool anyStarted = false;
+    bool anyPrepared = false;
     if (gNommoDev != kAudioObjectUnknown) {
         if (AudioDeviceCreateIOProcID(gNommoDev, nommoIOProc, NULL, &gNommoProc) == noErr) {
-            if (AudioDeviceStart(gNommoDev, gNommoProc) == noErr) anyStarted = true;
+            anyPrepared = true;
         }
     }
     if (gLeviDev != kAudioObjectUnknown) {
         if (AudioDeviceCreateIOProcID(gLeviDev, leviIOProc, NULL, &gLeviProc) == noErr) {
-            if (AudioDeviceStart(gLeviDev, gLeviProc) == noErr) anyStarted = true;
+            anyPrepared = true;
         }
     }
 
-    if (anyStarted) {
-        atomic_store_explicit(&gOutputsSuspended, false, memory_order_release);
+    if (anyPrepared) {
+        gNommoRunning = false;
+        gLeviRunning  = false;
+        // Start suspended (zero-CPU sleep) until audio actually arrives!
+        atomic_store_explicit(&gOutputsSuspended, true, memory_order_release);
         atomic_store_explicit(&gPullThreadRunning, true, memory_order_release);
         if (pthread_create(&gPullThread, NULL, pullThreadMain, NULL) == 0) {
             gPullThreadCreated = true;
             gRunning = true;
+            if (atomic_load_explicit(&gVirtualIORunning, memory_order_acquire)) {
+                wake_pull_thread();
+            }
         } else {
             atomic_store_explicit(&gPullThreadRunning, false, memory_order_release);
             stop_io_locked();
@@ -890,6 +1179,7 @@ static void start_io_locked(void) {
 // MARK: - Public API
 
 bool router_init(rs_state_callback_t on_change) {
+    ensure_tap_mutexes_inited();
     pthread_mutex_lock(&gCtrlMutex);
     gOnChange = on_change;
 
@@ -915,14 +1205,20 @@ bool router_init(rs_state_callback_t on_change) {
     gBuiltInDev = b;
 
     if (gVirtualDev != kAudioObjectUnknown) {
-        attach_volume_listener(gVirtualDev);
-        Float32 safeVol = 0.25f; // 0.25^3 = -36 dB, gentle comfortable start volume
-        AudioObjectPropertyAddress vAddr = {
-            kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            kAudioDevicePropertyScopeOutput,
-            kAudioObjectPropertyElementMain
-        };
-        AudioObjectSetPropertyData(gVirtualDev, &vAddr, 0, NULL, sizeof(safeVol), &safeVol);
+        attach_virtual_listeners(gVirtualDev);
+        // Preserve existing virtual volume if reasonable; only clamp if uninitialized
+        sync_master_from_virtual_device(gVirtualDev);
+        Float32 curVol = atomic_load_explicit(&gMasterVolScalar, memory_order_relaxed);
+        if (curVol <= 0.001f || curVol > 0.99f) {
+            Float32 safeVol = 0.25f;
+            AudioObjectPropertyAddress vAddr = {
+                kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectSetPropertyData(gVirtualDev, &vAddr, 0, NULL, sizeof(safeVol), &safeVol);
+            atomic_store_explicit(&gMasterVolScalar, safeVol, memory_order_relaxed);
+        }
         start_io_locked();
         if (gRunning) {
             set_default_output_device(gVirtualDev);
@@ -945,14 +1241,14 @@ void router_refresh_devices(void) {
     if (changed || (!gRunning && v != kAudioObjectUnknown && (n != kAudioObjectUnknown || l != kAudioObjectUnknown))) {
         bool wasRunning = gRunning;
         stop_io_locked();
-        detach_volume_listener();
+        detach_virtual_listeners();
         gVirtualDev = v;
         atomic_store_explicit(&gVirtualDevAtomic, v, memory_order_release);
         gNommoDev = n;
         gLeviDev = l;
         gBuiltInDev = b;
         if (gVirtualDev != kAudioObjectUnknown) {
-            attach_volume_listener(gVirtualDev);
+            attach_virtual_listeners(gVirtualDev);
             start_io_locked();
             if (!wasRunning && gRunning) {
                 set_default_output_device(gVirtualDev);
@@ -980,8 +1276,12 @@ void router_shutdown(bool restore_default_output) {
     AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &defAddr, systemDevicesListener, NULL);
 
     stop_io_locked();
-    detach_volume_listener();
+    detach_virtual_listeners();
     atomic_store_explicit(&gVirtualDevAtomic, kAudioObjectUnknown, memory_order_release);
+
+    for (int i = 0; i < RS_MAX_TAP_SLOTS; i++) {
+        router_tap_free_slot(i);
+    }
 
     if (gNommoDev != kAudioObjectUnknown) {
         set_device_hardware_volume(gNommoDev, 0.30f);
@@ -1029,6 +1329,7 @@ rs_router_state_t router_get_state(void) {
     s.running                 = gRunning;
     pthread_mutex_unlock(&gCtrlMutex);
 
+    s.sleeping        = atomic_load_explicit(&gOutputsSuspended, memory_order_relaxed);
     s.surround_active = (atomic_load_explicit(&gSurroundActive, memory_order_relaxed) != 0);
     s.master_volume   = atomic_load_explicit(&gMasterVolScalar, memory_order_relaxed);
     s.master_muted    = (atomic_load_explicit(&gMasterMuted, memory_order_relaxed) != 0);
@@ -1075,7 +1376,11 @@ void router_set_master_mute(bool muted) {
 }
 
 void router_set_mode(rs_mode_t mode) {
-    atomic_store_explicit(&gMode, (int)mode, memory_order_relaxed);
+    atomic_store_explicit(&gMode, (int)mode, memory_order_release);
+    pthread_mutex_lock(&gCtrlMutex);
+    bool testActive = (atomic_load_explicit(&gTestToneFrame, memory_order_relaxed) >= 0);
+    sync_streams_for_mode_locked(testActive);
+    pthread_mutex_unlock(&gCtrlMutex);
 }
 
 void router_set_nommo_gain(float gain) {
@@ -1105,7 +1410,8 @@ void router_set_delay_ms(float delay_ms) {
 }
 
 void router_play_test_tone(void) {
-    atomic_store_explicit(&gTestToneFrame, 0, memory_order_relaxed);
+    atomic_store_explicit(&gTestToneFrame, 0, memory_order_release);
+    wake_pull_thread();
 }
 
 void router_set_alert_use_builtin_speaker(bool use_builtin) {

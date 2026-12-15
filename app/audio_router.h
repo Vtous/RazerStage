@@ -21,6 +21,7 @@ typedef struct {
     bool builtin_speaker_present;
     bool alert_uses_builtin;
     bool running;
+    bool sleeping;
     bool surround_active;
 
     float master_volume;    // 0.0 .. 1.0
@@ -56,7 +57,9 @@ void router_set_alert_use_builtin_speaker(bool use_builtin);
 float router_get_system_alert_volume(void);
 void router_set_system_alert_volume(float scalar);
 
-// Per-app Process Tap audio injection (48kHz interleaved 6ch float32)
+// Per-app Process Tap audio injection (48kHz interleaved 6ch float32, dynamically allocated)
+void router_tap_alloc_slot(int slot);
+void router_tap_free_slot(int slot);
 void router_tap_push_6ch(int slot, const float *interleaved_6ch, uint32_t frame_count);
 void router_tap_clear_slot(int slot);
 

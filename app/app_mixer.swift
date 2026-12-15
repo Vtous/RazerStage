@@ -25,7 +25,7 @@ private final class ActiveAppTap {
     private var targetGain: Float
     private var smoothGain: Float
     private var resamplePhase: Double = 0.0
-    private var scratch = [Float](repeating: 0, count: 8192)
+    private var scratch = [Float](repeating: 0, count: 4096)
 
     init(bundleID: String, slot: Int32, processObjectIDs: [AudioObjectID], initialGain: Float) {
         self.bundleID = bundleID
@@ -44,7 +44,9 @@ private final class ActiveAppTap {
     func start() -> Bool {
         guard !processObjectIDs.isEmpty else { return false }
 
-        // Tap raw 6ch stream of RazerStage directly (isMixdown = false) to avoid macOS 6ch->2ch downmix attenuation!
+        router_tap_alloc_slot(slot)
+
+        // Tap raw 6ch stream of RazerStage directly (isMixdown = false) to avoid macOS 6ch->2ch downmix attenuation
         let desc = CATapDescription()
         desc.processes = processObjectIDs
         desc.deviceUID = "com.local.razerstage.device"
@@ -59,11 +61,11 @@ private final class ActiveAppTap {
         var newTapID: AudioObjectID = kAudioObjectUnknown
         let tapStatus = AudioHardwareCreateProcessTap(desc, &newTapID)
         guard tapStatus == noErr, newTapID != kAudioObjectUnknown else {
+            router_tap_free_slot(slot)
             return false
         }
         self.tapID = newTapID
 
-        // Query tap format (sample rate & channels)
         var fmtAddr = AudioObjectPropertyAddress(
             mSelector: kAudioTapPropertyFormat,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -91,6 +93,7 @@ private final class ActiveAppTap {
         guard aggStatus == noErr, newAggID != kAudioObjectUnknown else {
             AudioHardwareDestroyProcessTap(newTapID)
             self.tapID = kAudioObjectUnknown
+            router_tap_free_slot(slot)
             return false
         }
         self.aggID = newAggID
@@ -217,7 +220,7 @@ private final class ActiveAppTap {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = kAudioObjectUnknown
         }
-        router_tap_clear_slot(slot)
+        router_tap_free_slot(slot)
     }
 
     deinit {
@@ -228,6 +231,7 @@ private final class ActiveAppTap {
 final class PerAppAudioMixer {
     private let kPrefVolumes = "rs_app_volumes"
     private let kPrefMutes   = "rs_app_mutes"
+    private let kTapIdleTeardownSec: TimeInterval = 10.0
 
     private let priorityBundleIDs: [String] = [
         "com.google.Chrome",
@@ -246,6 +250,11 @@ final class PerAppAudioMixer {
     private var savedMutes: [String: Bool] = [:]
     private var activeTaps: [String: AnyObject] = [:] // [bundleID: ActiveAppTap]
     private var usedSlots = Set<Int32>()
+
+    // On-demand lazy tap listeners & grace timers (0 taps when apps are silent!)
+    private var monitoredProcListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var tapIdleTimers: [String: Timer] = [:]
+    private var pendingSyncWorkItem: DispatchWorkItem?
 
     private var listenerBlock: AudioObjectPropertyListenerBlock?
     var onAppsChanged: (() -> Void)?
@@ -267,10 +276,7 @@ final class PerAppAudioMixer {
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.syncActiveTaps()
-                self?.onAppsChanged?()
-            }
+            self?.scheduleSync()
         }
         listenerBlock = block
         AudioObjectAddPropertyListenerBlock(
@@ -282,7 +288,27 @@ final class PerAppAudioMixer {
         syncActiveTaps()
     }
 
+    private func scheduleSync() {
+        pendingSyncWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.syncActiveTaps()
+            self?.onAppsChanged?()
+        }
+        pendingSyncWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
+    }
+
     func stopAll() {
+        pendingSyncWorkItem?.cancel()
+        pendingSyncWorkItem = nil
+
+        for (_, timer) in tapIdleTimers {
+            timer.invalidate()
+        }
+        tapIdleTimers.removeAll()
+
+        removeAllProcessListeners()
+
         if let block = listenerBlock {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -306,7 +332,43 @@ final class PerAppAudioMixer {
         usedSlots.removeAll()
     }
 
-    func listAudioApps() -> [AudioAppEntry] {
+    private func removeAllProcessListeners() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for (objID, block) in monitoredProcListeners {
+            AudioObjectRemovePropertyListenerBlock(objID, &addr, DispatchQueue.main, block)
+        }
+        monitoredProcListeners.removeAll()
+    }
+
+    private func updateMonitoredProcesses(_ targetObjIDs: Set<AudioObjectID>) {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        // Detach listeners for processes no longer tracked
+        for objID in Array(monitoredProcListeners.keys) where !targetObjIDs.contains(objID) {
+            if let block = monitoredProcListeners.removeValue(forKey: objID) {
+                AudioObjectRemovePropertyListenerBlock(objID, &addr, DispatchQueue.main, block)
+            }
+        }
+        // Attach listeners for new processes of customized apps (0 CPU/RAM until playback starts!)
+        for objID in targetObjIDs where monitoredProcListeners[objID] == nil {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.syncActiveTaps()
+                self?.onAppsChanged?()
+            }
+            if AudioObjectAddPropertyListenerBlock(objID, &addr, DispatchQueue.main, block) == noErr {
+                monitoredProcListeners[objID] = block
+            }
+        }
+    }
+
+    func listAudioApps(includeIcons: Bool = false) -> [AudioAppEntry] {
         let runningGUIApps = NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier
         }
@@ -317,7 +379,6 @@ final class PerAppAudioMixer {
             }
         }
 
-        // Scan CoreAudio process objects
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -342,13 +403,11 @@ final class PerAppAudioMixer {
 
             if rawBundle == Bundle.main.bundleIdentifier { continue }
 
-            // Map helper processes back to their parent GUI app bundleID
             var parentBundle: String? = nil
             if !rawBundle.isEmpty {
                 if guiByBundle[rawBundle] != nil {
                     parentBundle = rawBundle
                 } else {
-                    // e.g. com.google.Chrome.helper -> com.google.Chrome
                     for candidate in guiByBundle.keys {
                         if rawBundle.hasPrefix(candidate + ".") {
                             parentBundle = candidate
@@ -357,7 +416,6 @@ final class PerAppAudioMixer {
                     }
                 }
             }
-            // Fallback for WebKit GPU helpers (e.g. "QQ音乐 Graphics and Media")
             if parentBundle == nil && !procAppName.isEmpty {
                 for (bid, guiApp) in guiByBundle {
                     if let loc = guiApp.localizedName, !loc.isEmpty, procAppName.hasPrefix(loc + " ") {
@@ -375,7 +433,6 @@ final class PerAppAudioMixer {
             }
         }
 
-        // Collect visible apps: priority running apps + any app currently outputting audio + any app with customized volume
         var visibleBundles = Set<String>()
         for bid in priorityBundleIDs {
             if guiByBundle[bid] != nil {
@@ -401,7 +458,7 @@ final class PerAppAudioMixer {
             entries.append(AudioAppEntry(
                 bundleID: bid,
                 name: app.localizedName ?? bid,
-                icon: app.icon,
+                icon: includeIcons ? app.icon : nil,
                 processObjectIDs: objs,
                 isPlaying: playingBundles.contains(bid),
                 volume: vol,
@@ -410,7 +467,6 @@ final class PerAppAudioMixer {
             ))
         }
 
-        // Sort: Chrome & QQ Music & Telegram first, then playing, then alphabetical
         entries.sort { a, b in
             let ia = priorityBundleIDs.firstIndex(of: a.bundleID) ?? 999
             let ib = priorityBundleIDs.firstIndex(of: b.bundleID) ?? 999
@@ -430,7 +486,6 @@ final class PerAppAudioMixer {
         persistPrefs()
 
         if #available(macOS 14.2, *), clamped < 0.995, let tap = activeTaps[bundleID] as? ActiveAppTap {
-            // Fast path while dragging: update gain directly without recreating tap
             let muted = savedMutes[bundleID] ?? false
             let gain: Float = muted ? 0.0 : powf(clamped, 1.5)
             tap.setGain(gain)
@@ -449,37 +504,60 @@ final class PerAppAudioMixer {
     func syncActiveTaps() {
         guard #available(macOS 14.2, *) else { return }
 
-        let apps = listAudioApps()
+        let apps = listAudioApps(includeIcons: false)
         var byBundle: [String: AudioAppEntry] = [:]
-        for a in apps { byBundle[a.bundleID] = a }
+        var monitorObjIDs = Set<AudioObjectID>()
 
-        // Remove taps for apps no longer needing one (100% unmuted or exited)
-        for bid in Array(activeTaps.keys) {
-            guard let entry = byBundle[bid],
-                  (entry.muted || entry.volume < 0.995),
-                  !entry.processObjectIDs.isEmpty else {
-                if let tap = activeTaps.removeValue(forKey: bid) as? ActiveAppTap {
-                    tap.stop()
-                    usedSlots.remove(tap.slot)
-                }
-                continue
-            }
-            // Refresh tap if process list changed (e.g. Chrome spawned a new audio Helper)
-            if let tap = activeTaps[bid] as? ActiveAppTap {
-                if Set(tap.processObjectIDs) != Set(entry.processObjectIDs) {
-                    tap.stop()
-                    usedSlots.remove(tap.slot)
-                    activeTaps.removeValue(forKey: bid)
-                } else {
-                    let gain: Float = entry.muted ? 0.0 : powf(entry.volume, 1.5)
-                    tap.setGain(gain)
+        for a in apps {
+            byBundle[a.bundleID] = a
+            if a.muted || a.volume < 0.995 {
+                for oid in a.processObjectIDs {
+                    monitorObjIDs.insert(oid)
                 }
             }
         }
 
-        // Create taps for apps that need attenuation/mute
+        // Keep lightweight CoreAudio output-running listeners on customized apps so taps start lazily on playback
+        updateMonitoredProcesses(monitorObjIDs)
+
+        // Check existing active taps
+        for bid in Array(activeTaps.keys) {
+            guard let entry = byBundle[bid],
+                  (entry.muted || entry.volume < 0.995),
+                  !entry.processObjectIDs.isEmpty else {
+                // Immediately stop tap if app returned to 100%, unmuted, or exited
+                teardownTap(for: bid)
+                continue
+            }
+
+            if entry.isPlaying {
+                // App is actively playing -> cancel any idle teardown timer
+                tapIdleTimers.removeValue(forKey: bid)?.invalidate()
+
+                if let tap = activeTaps[bid] as? ActiveAppTap {
+                    if Set(tap.processObjectIDs) != Set(entry.processObjectIDs) {
+                        teardownTap(for: bid)
+                    } else {
+                        let gain: Float = entry.muted ? 0.0 : powf(entry.volume, 1.5)
+                        tap.setGain(gain)
+                    }
+                }
+            } else {
+                // App stopped playing -> tear down tap after 10s grace period to free CPU & RAM!
+                if tapIdleTimers[bid] == nil {
+                    tapIdleTimers[bid] = Timer.scheduledTimer(withTimeInterval: kTapIdleTeardownSec, repeats: false) { [weak self] _ in
+                        self?.tapIdleTimers.removeValue(forKey: bid)
+                        self?.teardownTap(for: bid)
+                        self?.onAppsChanged?()
+                    }
+                }
+            }
+        }
+
+        // Only create taps for customized apps that are CURRENTLY PLAYING (on-demand lazy tap!)
         for entry in apps {
             guard entry.muted || entry.volume < 0.995 else { continue }
+            guard entry.isPlaying else { continue }
             guard activeTaps[entry.bundleID] == nil else { continue }
             guard !entry.processObjectIDs.isEmpty else { continue }
             guard let slot = allocateSlot() else { continue }
@@ -495,6 +573,15 @@ final class PerAppAudioMixer {
                 activeTaps[entry.bundleID] = tap
                 usedSlots.insert(slot)
             }
+        }
+    }
+
+    @available(macOS 14.2, *)
+    private func teardownTap(for bundleID: String) {
+        tapIdleTimers.removeValue(forKey: bundleID)?.invalidate()
+        if let tap = activeTaps.removeValue(forKey: bundleID) as? ActiveAppTap {
+            tap.stop()
+            usedSlots.remove(tap.slot)
         }
     }
 

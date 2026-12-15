@@ -6,6 +6,8 @@ private let kPrefNommoGain = "rs_nommo_gain"
 private let kPrefLeviGain = "rs_levi_gain"
 private let kPrefDelayMs = "rs_delay_ms"
 private let kPrefAlertBuiltin = "rs_alert_builtin"
+private let kPrefNightSchedule = "rs_night_schedule_enabled"
+private let kPrefDaytimeMode = "rs_daytime_mode"
 
 // Bridge C callback to Swift singleton
 private weak var gSharedDelegate: AppDelegate?
@@ -190,6 +192,7 @@ final class StagePopoverController: NSViewController {
         action: nil
     )
     private let modeDescLabel = NSTextField(labelWithString: "")
+    private let nightScheduleCheckbox = NSButton(checkboxWithTitle: "夜间自动仅利维坦（22:00–07:00，省电）", target: nil, action: nil)
 
     private let nommoValLabel = NSTextField(labelWithString: "100%")
     private let nommoSlider = NSSlider(value: 100, minValue: 0, maxValue: 150, target: nil, action: nil)
@@ -222,6 +225,10 @@ final class StagePopoverController: NSViewController {
     var appMixer: PerAppAudioMixer?
     var onToggleLaunchAtLogin: (() -> Void)?
     var isLaunchAtLoginEnabled: (() -> Bool)?
+    var isNightScheduleEnabled: (() -> Bool)?
+    var isNightHoursNow: (() -> Bool)?
+    var onToggleNightSchedule: ((Bool) -> Void)?
+    var onManualModeChanged: ((rs_mode_t) -> Void)?
     var onQuit: (() -> Void)?
 
     private var meterTimer: Timer?
@@ -304,6 +311,11 @@ final class StagePopoverController: NSViewController {
         modeDescLabel.maximumNumberOfLines = 2
         modeDescLabel.preferredMaxLayoutWidth = 308
         rootStack.addArrangedSubview(modeDescLabel)
+
+        nightScheduleCheckbox.controlSize = .small
+        nightScheduleCheckbox.target = self
+        nightScheduleCheckbox.action = #selector(toggleNightSchedule)
+        rootStack.addArrangedSubview(nightScheduleCheckbox)
 
         rootStack.addArrangedSubview(makeSeparator())
 
@@ -459,6 +471,12 @@ final class StagePopoverController: NSViewController {
         super.viewWillDisappear()
         meterTimer?.invalidate()
         meterTimer = nil
+        // Release row views & app icon bitmaps while popover is closed to minimize RAM footprint
+        for v in appsContainer.arrangedSubviews {
+            appsContainer.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        appRowsByBundle.removeAll()
     }
 
     private func makeSeparator() -> NSBox {
@@ -496,7 +514,7 @@ final class StagePopoverController: NSViewController {
 
     func rebuildAppRows() {
         guard let mixer = appMixer else { return }
-        let entries = mixer.listAudioApps()
+        let entries = mixer.listAudioApps(includeIcons: true)
 
         for v in appsContainer.arrangedSubviews {
             appsContainer.removeArrangedSubview(v)
@@ -529,14 +547,24 @@ final class StagePopoverController: NSViewController {
     func refreshUI(rebuildApps: Bool = false) {
         let st = router_get_state()
 
+        let isNight = isNightHoursNow?() ?? false
         if !st.driver_present {
             statusBadge.stringValue = "未安装虚拟驱动"
             statusBadge.textColor = .systemRed
         } else if !st.driver_is_default {
             statusBadge.stringValue = "未设为默认输出"
             statusBadge.textColor = .systemOrange
+        } else if st.running && st.sleeping {
+            statusBadge.stringValue = isNight ? "夜间休眠中" : "休眠省电中"
+            statusBadge.textColor = .systemTeal
         } else if st.running {
-            statusBadge.stringValue = st.surround_active ? "运行中 · 5.1 环绕源" : "运行中"
+            if st.surround_active {
+                statusBadge.stringValue = "运行中 · 5.1 环绕源"
+            } else if st.mode == RS_MODE_LEVI_ONLY && isNight {
+                statusBadge.stringValue = "夜间单路运行"
+            } else {
+                statusBadge.stringValue = "运行中"
+            }
             statusBadge.textColor = .systemGreen
         } else {
             statusBadge.stringValue = "等待音响接入"
@@ -590,6 +618,7 @@ final class StagePopoverController: NSViewController {
         if !isDragging { delaySlider.doubleValue = Double(dMs) }
         delayValLabel.stringValue = dMs == 0 ? "0 ms" : (dMs > 0 ? "+\(dMs) ms" : "\(dMs) ms")
 
+        nightScheduleCheckbox.state = (isNightScheduleEnabled?() ?? true) ? .on : .off
         setDefaultButton.isHidden = !st.driver_present || st.driver_is_default
         loginCheckbox.state = (isLaunchAtLoginEnabled?() ?? false) ? .on : .off
 
@@ -620,6 +649,13 @@ final class StagePopoverController: NSViewController {
         let mode = rs_mode_t(rawValue: UInt32(idx))
         router_set_mode(mode)
         UserDefaults.standard.set(idx, forKey: kPrefMode)
+        onManualModeChanged?(mode)
+        refreshUI()
+    }
+
+    @objc private func toggleNightSchedule() {
+        let enabled = (nightScheduleCheckbox.state == .on)
+        onToggleNightSchedule?(enabled)
         refreshUI()
     }
 
@@ -686,15 +722,76 @@ final class StagePopoverController: NSViewController {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
-    private let popoverVC = StagePopoverController()
+    private var popover: NSPopover?
+    private var popoverVC: StagePopoverController?
     private let appMixer = PerAppAudioMixer()
+
+    private var nightScheduleTimer: Timer?
+    private var lastSchedulePeriod: String = ""
+    private var manualOverridePeriod: String = ""
+    private var lastStatusRenderKey: String = ""
 
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(kLaunchAgentLabel).plist")
+    }
+
+    private func isNightScheduleEnabled() -> Bool {
+        let ud = UserDefaults.standard
+        if ud.object(forKey: kPrefNightSchedule) == nil {
+            return true // Default ON: 22:00–07:00 Leviathan-only power-saving schedule
+        }
+        return ud.bool(forKey: kPrefNightSchedule)
+    }
+
+    private func isNightHoursNow() -> Bool {
+        let hour = Calendar.current.component(.hour, from: Date())
+        return hour >= 22 || hour < 7
+    }
+
+    private func currentPeriodKey() -> String {
+        let cal = Calendar.current
+        let now = Date()
+        let comps = cal.dateComponents([.year, .month, .day, .hour], from: now)
+        let hour = comps.hour ?? 12
+        // Group 22:00..23:59 with the following 00:00..06:59 into one continuous night key
+        let anchorDate: Date
+        if hour < 7 {
+            anchorDate = cal.date(byAdding: .day, value: -1, to: now) ?? now
+        } else {
+            anchorDate = now
+        }
+        let ac = cal.dateComponents([.year, .month, .day], from: anchorDate)
+        let tag = (hour >= 22 || hour < 7) ? "night" : "day"
+        return "\(ac.year ?? 0)-\(ac.month ?? 0)-\(ac.day ?? 0)-\(tag)"
+    }
+
+    private func applyNightSchedule(force: Bool = false) {
+        guard isNightScheduleEnabled() else { return }
+        let period = currentPeriodKey()
+        if !force && period == lastSchedulePeriod { return }
+        if !force && manualOverridePeriod == period { return }
+
+        lastSchedulePeriod = period
+        let ud = UserDefaults.standard
+
+        if isNightHoursNow() {
+            let curMode = router_get_state().mode
+            if curMode != RS_MODE_LEVI_ONLY {
+                ud.set(Int(curMode.rawValue), forKey: kPrefDaytimeMode)
+            }
+            router_set_mode(RS_MODE_LEVI_ONLY)
+        } else {
+            let savedDay = ud.object(forKey: kPrefDaytimeMode) != nil
+                ? rs_mode_t(rawValue: UInt32(ud.integer(forKey: kPrefDaytimeMode)))
+                : RS_MODE_CINEMA_31
+            let targetMode = (savedDay == RS_MODE_LEVI_ONLY) ? RS_MODE_CINEMA_31 : savedDay
+            router_set_mode(targetMode)
+            ud.set(Int(targetMode.rawValue), forKey: kPrefMode)
+        }
+        handleRouterStateChanged()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -728,8 +825,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = router_init(routerStateChangedCallback)
 
         appMixer.onAppsChanged = { [weak self] in
-            guard let self = self, self.popover.isShown else { return }
-            self.popoverVC.rebuildAppRows()
+            guard let self = self, self.popover?.isShown == true else { return }
+            self.popoverVC?.rebuildAppRows()
         }
         appMixer.startMonitoring()
 
@@ -739,20 +836,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             btn.action = #selector(togglePopover)
         }
 
-        popoverVC.appMixer = appMixer
-        popover.contentViewController = popoverVC
-        popover.behavior = .transient
-        popover.animates = true
-
-        popoverVC.isLaunchAtLoginEnabled = { [weak self] in
-            self?.isLaunchAtLoginEnabled() ?? false
+        // Apply 22:00–07:00 schedule at launch & check once per minute with generous timer coalescing
+        applyNightSchedule(force: true)
+        let sched = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            self?.applyNightSchedule(force: false)
         }
-        popoverVC.onToggleLaunchAtLogin = { [weak self] in
-            self?.toggleLaunchAtLogin()
-        }
-        popoverVC.onQuit = {
-            NSApp.terminate(nil)
-        }
+        sched.tolerance = 15.0
+        nightScheduleTimer = sched
 
         updateStatusButton()
 
@@ -765,6 +855,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        nightScheduleTimer?.invalidate()
+        nightScheduleTimer = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         appMixer.stopAll()
         router_shutdown(true)
@@ -773,14 +865,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func handleWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             router_refresh_devices()
+            self?.applyNightSchedule(force: false)
             self?.appMixer.syncActiveTaps()
         }
     }
 
     func handleRouterStateChanged() {
         updateStatusButton()
-        if popover.isShown {
-            popoverVC.refreshUI()
+        if popover?.isShown == true {
+            popoverVC?.refreshUI()
         }
     }
 
@@ -797,14 +890,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             iconName = "hifispeaker.2.fill"
         }
 
-        if let img = NSImage(systemSymbolName: iconName, accessibilityDescription: "RazerStage") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-            let configured = img.withSymbolConfiguration(cfg) ?? img
-            configured.isTemplate = true
-            button.image = configured
-            button.imagePosition = .imageLeading
-        }
-
         let title: String
         if !st.driver_present {
             title = " !"
@@ -813,6 +898,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             title = " \(Int(round(st.master_volume * 100.0)))%"
         }
+
+        let renderKey = "\(iconName)|\(title)"
+        if renderKey == lastStatusRenderKey { return }
+        lastStatusRenderKey = renderKey
+
+        if let img = NSImage(systemSymbolName: iconName, accessibilityDescription: "RazerStage") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            let configured = img.withSymbolConfiguration(cfg) ?? img
+            configured.isTemplate = true
+            button.image = configured
+            button.imagePosition = .imageLeading
+        }
+
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         ]
@@ -821,13 +919,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePopover() {
         guard let button = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            popoverVC.refreshUI(rebuildApps: true)
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if let existing = popover, existing.isShown {
+            existing.performClose(nil)
+            return
         }
+
+        // Lazily instantiate popover & view controller on demand; released on close to free glass backing store
+        let vc = StagePopoverController()
+        vc.appMixer = appMixer
+        vc.isLaunchAtLoginEnabled = { [weak self] in
+            self?.isLaunchAtLoginEnabled() ?? false
+        }
+        vc.onToggleLaunchAtLogin = { [weak self] in
+            self?.toggleLaunchAtLogin()
+        }
+        vc.isNightScheduleEnabled = { [weak self] in
+            self?.isNightScheduleEnabled() ?? true
+        }
+        vc.isNightHoursNow = { [weak self] in
+            self?.isNightHoursNow() ?? false
+        }
+        vc.onToggleNightSchedule = { [weak self] enabled in
+            UserDefaults.standard.set(enabled, forKey: kPrefNightSchedule)
+            if enabled {
+                self?.manualOverridePeriod = ""
+                self?.applyNightSchedule(force: true)
+            }
+        }
+        vc.onManualModeChanged = { [weak self] mode in
+            guard let self = self else { return }
+            self.manualOverridePeriod = self.currentPeriodKey()
+            if mode != RS_MODE_LEVI_ONLY {
+                UserDefaults.standard.set(Int(mode.rawValue), forKey: kPrefDaytimeMode)
+            }
+        }
+        vc.onQuit = {
+            NSApp.terminate(nil)
+        }
+
+        let pop = NSPopover()
+        pop.delegate = self
+        pop.contentViewController = vc
+        pop.behavior = .transient
+        pop.animates = true
+
+        self.popoverVC = vc
+        self.popover = pop
+
+        _ = vc.view
+        vc.refreshUI(rebuildApps: true)
+        NSApp.activate(ignoringOtherApps: true)
+        pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover?.contentViewController = nil
+        popover = nil
+        popoverVC = nil
     }
 
     private func isLaunchAtLoginEnabled() -> Bool {
